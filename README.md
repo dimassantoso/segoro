@@ -11,6 +11,6 @@ Minimal, zero-dependency Rust VT100 terminal core (`segoro_core`) with Android, 
 ## Triggering a Release
 Push a version tag (or run **Release Mobile Apps** manually in GitHub Actions):
 ```bash
-git tag v1.1.0
-git push origin v1.1.0
+git tag v0.0.1
+git push origin v0.0.1
 ```
