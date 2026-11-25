@@ -1,0 +1,144 @@
+{
+  "version": 1,
+  "values": [
+    {
+      "name": "default rows",
+      "group": "geometry",
+      "value": 24,
+      "unit": "rows",
+      "source": "function 0x1000039a4 ([TTBuiltinProfile init])"
+    },
+    {
+      "name": "default columns",
+      "group": "geometry",
+      "value": 80,
+      "unit": "columns",
+      "source": "function 0x1000039d0 ([TTBuiltinProfile init])"
+    },
+    {
+      "name": "min rows",
+      "group": "geometry",
+      "value": 1,
+      "unit": "rows",
+      "source": "function 0x10004bd26 ([TTProfile validateRowCount:error:])"
+    },
+    {
+      "name": "max rows",
+      "group": "geometry",
+      "value": 2048,
+      "unit": "rows",
+      "source": "function 0x10004bd3a ([TTProfile validateRowCount:error:])"
+    },
+    {
+      "name": "min columns",
+      "group": "geometry",
+      "value": 20,
+      "unit": "columns",
+      "source": "function 0x10004bde0 ([TTProfile validateColumnCount:error:])"
+    },
+    {
+      "name": "max columns",
+      "group": "geometry",
+      "value": 2048,
+      "unit": "columns",
+      "source": "function 0x10004bdf4 ([TTProfile validateColumnCount:error:])"
+    },
+    {
+      "name": "default scrollback lines",
+      "group": "buffer",
+      "value": 10000,
+      "unit": "lines",
+      "source": "function 0x100003a2c ([TTBuiltinProfile init])"
+    },
+    {
+      "name": "tab stop interval",
+      "group": "emulation",
+      "value": 8,
+      "unit": "columns",
+      "source": "function 0x10000dfc2 ([TTVT100Emulator resetTabStops])"
+    },
+    {
+      "name": "default terminal type",
+      "group": "emulation",
+      "value": "xterm-256color",
+      "source": "Terminal binary string table + TTVT100Emulator"
+    },
+    {
+      "name": "default font family",
+      "group": "typography",
+      "value": "SFMono-Regular",
+      "source": "function 0x100002f95 ([TTBuiltinProfile init])"
+    },
+    {
+      "name": "default font size",
+      "group": "typography",
+      "value": 11.0,
+      "unit": "pt",
+      "source": "function 0x100002f9c ([TTBuiltinProfile init])"
+    },
+    {
+      "name": "default profile",
+      "group": "profiles",
+      "value": "Basic",
+      "source": "Initial Settings/settings.plist"
+    },
+    {
+      "name": "profile format version",
+      "group": "profiles",
+      "value": 2.07,
+      "source": "function 0x100002def ([TTBuiltinProfile init])"
+    },
+    {
+      "name": "grayscale ramp start",
+      "group": "colors",
+      "value": 8,
+      "unit": "rgb_u8",
+      "source": "function 0x10005e4dc ([TTLogicalScreen colorAtIndex:])"
+    },
+    {
+      "name": "color cube size",
+      "group": "colors",
+      "value": 216,
+      "unit": "colors",
+      "source": "function 0x10005e4c4 ([TTLogicalScreen colorAtIndex:])"
+    },
+    {
+      "name": "ssh service bonjour type",
+      "group": "remote",
+      "value": "_ssh._tcp.",
+      "source": "function 0x10003d8e8 ([ServiceBrowser reloadServices])"
+    },
+    {
+      "name": "ssh port flag mode",
+      "group": "remote",
+      "value": "dashport",
+      "source": "function 0x10003d8e1 ([ServiceBrowser reloadServices])"
+    },
+    {
+      "name": "sftp port flag mode",
+      "group": "remote",
+      "value": "oport",
+      "source": "function 0x10003da21 ([ServiceBrowser reloadServices])"
+    },
+    {
+      "name": "cursor blink interval",
+      "group": "cursor",
+      "value": 0.5,
+      "unit": "s",
+      "source": "function 0x10003e88b ([TTBlinker updateTimer])"
+    },
+    {
+      "name": "visual bell duration",
+      "group": "feedback",
+      "value": 0.3,
+      "unit": "s",
+      "source": "function 0x10000f1da ([TTViewVisualBellAnimation initWithView:])"
+    },
+    {
+      "name": "bracketed paste sanitize end sequence",
+      "group": "security",
+      "value": true,
+      "source": "Localizable.loctable (Bracketed Paste Mode)"
+    }
+  ]
+}

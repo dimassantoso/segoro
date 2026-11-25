@@ -1,0 +1,159 @@
+name: Release Mobile Apps (Android + iOS)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish a GitHub Release with APK + iOS app attached'
+        type: boolean
+        default: true
+      release_tag:
+        description: 'Release tag when publishing manually (e.g. v1.1.0)'
+        type: string
+        default: 'v1.1.0'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-android:
+    name: Build Android APK (self-hosted gurame)
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Android APK via Docker
+        run: |
+          mkdir -p "${HOME}/.cache/segoro-apk"
+          SEGORO_DOCKER_CACHE_DIR="${HOME}/.cache/segoro-apk" bash app/mobile/docker-build-apk.sh
+          mkdir -p release-artifacts
+          cp app/mobile/segoro-terminal.apk release-artifacts/segoro-terminal.apk
+          ls -lh release-artifacts/segoro-terminal.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: release-artifacts/segoro-terminal.apk
+          if-no-files-found: error
+
+  build-ios:
+    name: Build iOS App (.ipa + XCFramework)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Rust toolchain and iOS targets
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+
+      - name: Build Rust SegoroCore.xcframework
+        run: |
+          bash app/mobile/build-ios.sh
+
+      - name: Install XcodeGen and generate Xcode project
+        run: |
+          brew install xcodegen
+          cd app/mobile/ios-app
+          xcodegen generate
+
+      - name: Build unsigned iOS app (.ipa)
+        run: |
+          cd app/mobile/ios-app
+          xcodebuild \
+            -project SegoroTerminal.xcodeproj \
+            -scheme SegoroTerminal \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+          mkdir -p build/ipa/Payload release-artifacts
+          cp -R build/Build/Products/Release-iphoneos/Segoro.app build/ipa/Payload/Segoro.app
+          (cd build/ipa && zip -qr ../../release-artifacts/Segoro-ios-unsigned.ipa Payload)
+          (cd ../ios-framework && zip -qr ../ios-app/release-artifacts/SegoroCore.xcframework.zip SegoroCore.xcframework)
+          ls -lh release-artifacts/
+
+      - name: Upload iOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-app
+          path: |
+            app/mobile/ios-app/release-artifacts/Segoro-ios-unsigned.ipa
+            app/mobile/ios-app/release-artifacts/SegoroCore.xcframework.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-android, build-ios]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [ "${EVENT_NAME}" = "push" ]; then
+            TAG="${REF_NAME}"
+          else
+            TAG="${INPUT_TAG}"
+          fi
+          if ! printf '%s' "${TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
+            echo "Invalid release tag '${TAG}'. Expected semantic tag like v1.1.0." >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Download Android artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: android-apk
+          path: release-files
+
+      - name: Download iOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ios-app
+          path: release-files
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-files
+          sha256sum segoro-terminal.apk Segoro-ios-unsigned.ipa SegoroCore.xcframework.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Segoro ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ## Downloads
+            - **Android (`segoro-terminal.apk`)** — Sideload directly on Android 8.0+ (arm64-v8a). Includes full Rust VT100 emulator, local `/system/bin/sh`, and modern SSH (Ed25519 / RSA-SHA2).
+            - **iOS (`Segoro-ios-unsigned.ipa`)** — Unsigned iOS 16+ app for sideloading via AltStore, SideStore, or Sideloadly (or build & sign in Xcode using `SegoroCore.xcframework.zip`).
+            - **Checksums (`SHA256SUMS.txt`)** — SHA-256 verification hashes for all release files.
+          files: |
+            release-files/segoro-terminal.apk
+            release-files/Segoro-ios-unsigned.ipa
+            release-files/SegoroCore.xcframework.zip
+            release-files/SHA256SUMS.txt

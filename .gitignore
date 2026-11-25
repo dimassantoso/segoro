@@ -1,0 +1,43 @@
+# macOS & OS files
+.DS_Store
+._*
+
+# Rust build artifacts
+app/target/
+
+# Android / Docker local build artifacts & caches
+app/mobile/.docker-cache/
+app/mobile/dist/
+app/mobile/*.apk
+app/mobile/android-app/.gradle/
+app/mobile/android-app/local.properties
+app/mobile/android-app/app/build/
+app/mobile/android-app/app/src/main/jniLibs/
+
+# iOS local build artifacts
+app/mobile/ios-framework/
+app/mobile/ios-app/build/
+app/mobile/ios-app/*.xcodeproj/
+app/mobile/ios-app/*.ipa
+
+# Local workspace scratch / investigation / logs (never commit)
+build-activity.log
+capture/
+checks/
+craft.json
+feed.json
+inbox/
+investigation.cany/
+pinned/
+reference/
+usage.json
+
+# Signing keys & secrets
+*.keystore
+*.jks
+*.p12
+*.mobileprovision
+*.pem
+*.key
+.env
+.env.*

@@ -1,0 +1,4 @@
+module SegoroCore {
+    header "segoro_core.h"
+    export *
+}
