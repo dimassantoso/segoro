@@ -11,9 +11,9 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: 'Release tag when publishing manually (e.g. v0.0.1)'
+        description: 'Release tag when publishing manually (e.g. v0.0.2)'
         type: string
-        default: 'v0.0.1'
+        default: 'v0.0.2'
 
 permissions:
   contents: read
@@ -34,9 +34,9 @@ jobs:
       - name: Build Android APK via Docker
         run: |
           mkdir -p "${HOME}/.cache/segoro-apk"
-          SEGORO_DOCKER_CACHE_DIR="${HOME}/.cache/segoro-apk" bash app/mobile/docker-build-apk.sh
+          SEGORO_DOCKER_CACHE_DIR="${HOME}/.cache/segoro-apk" bash scripts/build-android-docker.sh
           mkdir -p release-artifacts
-          cp app/mobile/segoro-terminal.apk release-artifacts/segoro-terminal.apk
+          cp dist/segoro-terminal.apk release-artifacts/segoro-terminal.apk
           ls -lh release-artifacts/segoro-terminal.apk
 
       - name: Upload Android APK artifact
@@ -60,17 +60,17 @@ jobs:
 
       - name: Build Rust SegoroCore.xcframework
         run: |
-          bash app/mobile/build-ios.sh
+          bash scripts/build-ios.sh
 
       - name: Install XcodeGen and generate Xcode project
         run: |
           brew install xcodegen
-          cd app/mobile/ios-app
+          cd clients/ios
           xcodegen generate
 
       - name: Build unsigned iOS app (.ipa)
         run: |
-          cd app/mobile/ios-app
+          cd clients/ios
           xcodebuild \
             -project SegoroTerminal.xcodeproj \
             -scheme SegoroTerminal \
@@ -85,7 +85,7 @@ jobs:
           mkdir -p build/ipa/Payload release-artifacts
           cp -R build/Build/Products/Release-iphoneos/Segoro.app build/ipa/Payload/Segoro.app
           (cd build/ipa && zip -qr ../../release-artifacts/Segoro-ios-unsigned.ipa Payload)
-          (cd ../ios-framework && zip -qr ../ios-app/release-artifacts/SegoroCore.xcframework.zip SegoroCore.xcframework)
+          (cd ../../build/ios && zip -qr ../../clients/ios/release-artifacts/SegoroCore.xcframework.zip SegoroCore.xcframework)
           ls -lh release-artifacts/
 
       - name: Upload iOS artifacts
@@ -93,8 +93,8 @@ jobs:
         with:
           name: ios-app
           path: |
-            app/mobile/ios-app/release-artifacts/Segoro-ios-unsigned.ipa
-            app/mobile/ios-app/release-artifacts/SegoroCore.xcframework.zip
+            clients/ios/release-artifacts/Segoro-ios-unsigned.ipa
+            clients/ios/release-artifacts/SegoroCore.xcframework.zip
           if-no-files-found: error
 
   publish-release:
@@ -118,7 +118,7 @@ jobs:
             TAG="${INPUT_TAG}"
           fi
           if ! printf '%s' "${TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
-            echo "Invalid release tag '${TAG}'. Expected semantic tag like v1.1.0." >&2
+            echo "Invalid release tag '${TAG}'. Expected semantic tag like v0.0.2." >&2
             exit 1
           fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
@@ -149,9 +149,9 @@ jobs:
           generate_release_notes: true
           body: |
             ## Downloads
-            - **Android (`segoro-terminal.apk`)** — Sideload directly on Android 8.0+ (arm64-v8a). Includes full Rust VT100 emulator, local `/system/bin/sh`, and modern SSH (Ed25519 / RSA-SHA2).
-            - **iOS (`Segoro-ios-unsigned.ipa`)** — Unsigned iOS 16+ app for sideloading via AltStore, SideStore, or Sideloadly (or build & sign in Xcode using `SegoroCore.xcframework.zip`).
-            - **Checksums (`SHA256SUMS.txt`)** — SHA-256 verification hashes for all release files.
+            - **Android (`segoro-terminal.apk`)** - Sideload directly on Android 8.0+ (arm64-v8a). Includes full Rust VT100 emulator, local `/system/bin/sh`, interactive SSH (Ed25519 / RSA-SHA2), tabs, text selection, tappable links, and background SSH keep-alive.
+            - **iOS (`Segoro-ios-unsigned.ipa`)** - Unsigned iOS 16+ app for sideloading via AltStore, SideStore, or Sideloadly (or build & sign in Xcode using `SegoroCore.xcframework.zip`).
+            - **Checksums (`SHA256SUMS.txt`)** - SHA-256 verification hashes for all release files.
           files: |
             release-files/segoro-terminal.apk
             release-files/Segoro-ios-unsigned.ipa

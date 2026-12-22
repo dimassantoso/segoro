@@ -1,0 +1,14 @@
+[package]
+name = "segoro-core"
+version.workspace = true
+edition.workspace = true
+description = "Zero-dependency Rust VT100/xterm-256color terminal emulator, autocomplete, and mobile FFI core"
+
+[lib]
+name = "segoro_core"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+# Intentionally empty: segoro-core MUST maintain zero external crate dependencies
+# so Android (.so) and iOS (.xcframework) binaries stay tiny and self-contained.
