@@ -7,6 +7,7 @@ import com.jcraft.jsch.UIKeyboardInteractive
 import com.jcraft.jsch.UserInfo
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import java.io.File
+import java.io.InputStreamReader
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.security.Security
@@ -24,7 +25,8 @@ data class SshTarget(
 interface SessionListener {
     fun onTerminalBytes(utf8Chunk: String, isSshStream: Boolean)
     fun onLocalCommandFinished()
-    fun onStatusChanged(connectedSshLabel: String?)
+    /** [endMessage] explains why the SSH session ended when [connectedSshLabel] is null. */
+    fun onStatusChanged(connectedSshLabel: String?, endMessage: String? = null)
     fun onConfirmHostKey(message: String): Boolean
     fun onPromptSecret(title: String, prompt: String): String?
 }
@@ -40,7 +42,7 @@ class TerminalSessionManager(
     companion object {
         private const val CONNECT_TIMEOUT_MS = 15_000
         private const val KEEPALIVE_INTERVAL_MS = 30_000
-        private const val KEEPALIVE_MAX_COUNT = 3
+        private const val KEEPALIVE_MAX_COUNT = 6 // tolerate ~3 min without network
         private const val LOCAL_DONE_MARKER = "\u001B]9;SEGORO_DONE\u0007"
         private val VALID_HOST_REGEX = Regex("""^[A-Za-z0-9._:\-\[\]]{1,253}$""")
         private val VALID_USER_REGEX = Regex("""^[A-Za-z0-9._\-]{1,64}$""")
@@ -143,6 +145,10 @@ class TerminalSessionManager(
 
     val isSshConnected: Boolean
         get() = sshChannel?.isConnected == true && sshSession?.isConnected == true
+
+    /** True from the moment a connection is requested until it ends. */
+    val isSshActive: Boolean
+        get() = connecting || sshSession != null
 
     fun startLocalShell() {
         stopLocalShell()
@@ -268,6 +274,8 @@ class TerminalSessionManager(
         ioExecutor.execute {
             var session: Session? = null
             var channel: ChannelShell? = null
+            var established = false
+            var endReason = "Disconnected from ${target.display()}."
             val keyBytes = privateKeyPem?.trim()?.takeIf { it.isNotEmpty() }?.toByteArray(StandardCharsets.UTF_8)
             val passBytes = keyPassphrase?.takeIf { it.isNotEmpty() }?.toByteArray(StandardCharsets.UTF_8)
             val initPwBytes = initialPassword?.takeIf { it.isNotEmpty() }?.toByteArray(StandardCharsets.UTF_8)
@@ -362,37 +370,43 @@ class TerminalSessionManager(
                 if (closed) throw IllegalStateException("Session closed")
                 sshLabel = target.display()
                 connecting = false
+                established = true
                 listener.onStatusChanged(sshLabel)
 
-                val buf = ByteArray(4096)
-                while (channel.isConnected && session.isConnected) {
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    if (n > 0) {
-                        val chunk = String(buf, 0, n, StandardCharsets.UTF_8)
-                        listener.onTerminalBytes(chunk, isSshStream = true)
-                    }
+                // Decoder keeps multi-byte characters intact across read boundaries
+                val reader = InputStreamReader(input, StandardCharsets.UTF_8)
+                val buf = CharArray(4096)
+                while (true) {
+                    val n = reader.read(buf)
+                    // Stop once the user disconnected so late output can't land on the local prompt
+                    if (n < 0 || sshSession !== session) break
+                    if (n > 0) listener.onTerminalBytes(String(buf, 0, n), isSshStream = true)
                 }
             } catch (e: Exception) {
                 val msg = e.message ?: e.javaClass.simpleName
-                listener.onTerminalBytes("[ssh] Connection failed: $msg\r\n", isSshStream = false)
+                if (established) {
+                    endReason = "Connection to ${target.display()} lost: $msg"
+                } else {
+                    listener.onTerminalBytes("[ssh] Connection failed: $msg\r\n", isSshStream = false)
+                }
             } finally {
                 keyBytes?.fill(0)
                 passBytes?.fill(0)
                 initPwBytes?.fill(0)
                 connecting = false
-                val wasConnected = sshLabel != null
                 runCatching { channel?.disconnect() }
                 runCatching { session?.disconnect() }
-                if (sshSession == session) {
+                if (!established) {
+                    sshChannel = null
+                    sshSession = null
+                    sshIn = null
+                    listener.onLocalCommandFinished()
+                } else if (sshSession === session) {
                     sshChannel = null
                     sshSession = null
                     sshIn = null
                     sshLabel = null
-                    listener.onStatusChanged(null)
-                    if (wasConnected) {
-                        listener.onTerminalBytes("\r\n[ssh] Disconnected.\r\n", isSshStream = false)
-                    }
+                    listener.onStatusChanged(null, "[ssh] $endReason")
                 }
             }
         }
@@ -412,10 +426,8 @@ class TerminalSessionManager(
                 runCatching { ch?.disconnect() }
                 runCatching { sess?.disconnect() }
             }.start()
-            listener.onStatusChanged(null)
-            if (!silent && label != null) {
-                listener.onTerminalBytes("\r\n[ssh] Disconnected from $label.\r\n", isSshStream = false)
-            }
+            val message = if (!silent && label != null) "[ssh] Disconnected from $label." else null
+            listener.onStatusChanged(null, message)
         }
     }
 

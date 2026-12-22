@@ -1,13 +1,19 @@
 package com.segoro.terminal
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.view.Gravity
@@ -17,6 +23,7 @@ import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
@@ -41,6 +48,14 @@ class MainActivity : Activity(), TerminalInputListener {
         private const val KEY_LAST_TARGET = "last_ssh_target"
         private const val KEY_LAST_PORT = "last_ssh_port"
         private const val MAX_HISTORY = 100
+
+        /**
+         * Undo whatever a remote full-screen app left behind when SSH ends: abort a half-received
+         * sequence, leave the alt screen, reset scroll region, style and modes (keeping the cursor),
+         * then start a new line and erase everything below it.
+         */
+        private const val RESET_AFTER_SSH =
+            "\u0018\u001B[?1049l\u001B7\u001B[r\u001B8\u001B[0m\u001B[?25h\u001B[?1l\u001B[?2004l\r\n\u001B[J"
 
         // True neutral darks (no navy, no slate), 4.5:1+ text contrast, one accent
         private val BG_GROUND = Color.BLACK
@@ -299,6 +314,7 @@ class MainActivity : Activity(), TerminalInputListener {
         if (idx < 0 || tabs.size <= 1) return
         tabs.removeAt(idx)
         tab.close()
+        updateKeepAlive()
         if (tab === activeTab) {
             selectTab(tabs[idx.coerceAtMost(tabs.size - 1)])
         } else {
@@ -512,7 +528,7 @@ class MainActivity : Activity(), TerminalInputListener {
         if (parsedSsh != null) {
             parsedSsh.onSuccess { target ->
                 saveLastTarget(target)
-                sessionManager.connectSsh(target)
+                connectActiveTab(target)
             }.onFailure { err ->
                 feedEmulator("${err.message}\r\n")
                 writeLocalPrompt(freshLine = false)
@@ -607,6 +623,21 @@ class MainActivity : Activity(), TerminalInputListener {
             .show()
     }
 
+    override fun onCopyText(text: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText("Segoro Terminal", text))
+    }
+
+    override fun onPasteRequest() = pasteFromClipboard()
+
+    override fun onOpenLink(url: String) {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, "No app can open this link", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun stepHistory(delta: Int) {
         if (commandHistory.isEmpty()) return
         val tab = activeTab
@@ -650,8 +681,7 @@ class MainActivity : Activity(), TerminalInputListener {
         val text = synchronized(rustLock) {
             if (activeTab.rustHandle == 0L) "" else nativeVisibleText(activeTab.rustHandle)
         }
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-        cm.setPrimaryClip(ClipData.newPlainText("Segoro Terminal", text))
+        onCopyText(text)
     }
 
     // --- Quiet Local Autocomplete & Safety Guard ---
@@ -737,6 +767,22 @@ class MainActivity : Activity(), TerminalInputListener {
             .apply()
     }
 
+    private fun connectActiveTab(target: SshTarget, password: String? = null, privateKey: String? = null) {
+        sessionManager.connectSsh(target, initialPassword = password, privateKeyPem = privateKey)
+        // Start while still in the foreground: Android refuses once the app is in the background
+        updateKeepAlive()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            // Only affects whether the notification is visible; sessions stay alive either way
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
+        }
+    }
+
+    private fun updateKeepAlive() {
+        SshKeepAliveService.update(this, tabs.count { it.sessionManager.isSshActive })
+    }
+
     private fun showSshDialog() {
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val lastTarget = prefs.getString(KEY_LAST_TARGET, "") ?: ""
@@ -808,7 +854,7 @@ class MainActivity : Activity(), TerminalInputListener {
                         val key = keyField.text.toString().takeIf { it.isNotBlank() }
                         localLine.setLength(0)
                         hideLocalSuggestions()
-                        sessionManager.connectSsh(target, initialPassword = pw, privateKeyPem = key)
+                        connectActiveTab(target, pw, key)
                     }
                     .onFailure { err ->
                         feedEmulator("\r\n[ssh] ${err.message}\r\n")
@@ -847,9 +893,10 @@ class MainActivity : Activity(), TerminalInputListener {
             if (!sessionManager.isSshConnected) {
                 writeLocalPrompt(freshLine = false, tab = this)
             }
+            runOnUiThread { if (!closed) updateKeepAlive() }
         }
 
-        override fun onStatusChanged(connectedSshLabel: String?) {
+        override fun onStatusChanged(connectedSshLabel: String?, endMessage: String?) {
             if (connectedSshLabel != null) {
                 // Clear synchronously BEFORE the SSH read loop starts so MOTD/prompt is never wiped
                 synchronized(rustLock) {
@@ -861,9 +908,12 @@ class MainActivity : Activity(), TerminalInputListener {
                 sshLabel = connectedSshLabel
                 localLine.setLength(0)
                 if (connectedSshLabel == null) {
-                    writeLocalPrompt(freshLine = true, tab = this)
+                    val message = if (endMessage != null) "$endMessage\r\n" else ""
+                    feedEmulator(RESET_AFTER_SSH + message, this)
+                    writeLocalPrompt(freshLine = false, tab = this)
                 }
                 refreshChrome()
+                updateKeepAlive()
                 if (connectedSshLabel != null && this === activeTab) {
                     hideLocalSuggestions()
                     terminalView.resetScroll()
@@ -937,8 +987,16 @@ class MainActivity : Activity(), TerminalInputListener {
         }
     }
 
+    /** Back leaves the app like Home does; finishing would close every tab. */
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        moveTaskToBack(true)
+    }
+
     override fun onDestroy() {
         tabs.forEach { it.close() }
+        tabs.clear()
+        updateKeepAlive()
         super.onDestroy()
     }
 }
