@@ -1,16 +1,56 @@
 import SwiftUI
 import UIKit
 
-/// True-black mobile terminal view powered by Rust `segoro_core`.
+/// Owns the open tabs and the command history they share.
 struct TerminalScreenView: View {
-    @State private var bridge = SegoroCoreBridge(cols: 48, rows: 24)
-    @State private var screenText: String = ""
-    @State private var currentLine: String = ""
+    @State private var tabs: [TerminalTab]
+    @State private var activeID: UUID
     @State private var history: [String] = []
-    @State private var historyIdx: Int = -1
+
+    init() {
+        let first = TerminalTab()
+        _tabs = State(initialValue: [first])
+        _activeID = State(initialValue: first.id)
+    }
+
+    var body: some View {
+        if let tab = tabs.first(where: { $0.id == activeID }) {
+            TerminalTabView(
+                tab: tab,
+                tabIDs: tabs.map(\.id),
+                history: $history,
+                onNewTab: openTab,
+                onSelectTab: { activeID = $0 },
+                onCloseTab: closeTab
+            )
+        }
+    }
+
+    private func openTab() {
+        let tab = TerminalTab()
+        tabs.append(tab)
+        activeID = tab.id
+    }
+
+    private func closeTab(_ id: UUID) {
+        guard tabs.count > 1, let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        if id == activeID {
+            activeID = tabs[index + 1 < tabs.count ? index + 1 : index - 1].id
+        }
+        tabs.remove(at: index)
+    }
+}
+
+/// True-black mobile terminal view powered by Rust `segoro_core`, showing the active tab.
+struct TerminalTabView: View {
+    @ObservedObject var tab: TerminalTab
+    let tabIDs: [UUID]
+    @Binding var history: [String]
+    let onNewTab: () -> Void
+    let onSelectTab: (UUID) -> Void
+    let onCloseTab: (UUID) -> Void
+
     @State private var ctrlArmed: Bool = false
-    @State private var suggestions: [AutocompleteItem] = []
-    @State private var safetyWarning: SafetyWarning? = nil
     @FocusState private var keyboardFocused: Bool
 
     private let bgGround = Color.black
@@ -28,37 +68,33 @@ struct TerminalScreenView: View {
         VStack(spacing: 0) {
             topBar
             Rectangle().fill(lineHair).frame(height: 1)
+            if tabIDs.count > 1 {
+                tabStrip
+            }
 
             ZStack(alignment: .topLeading) {
                 bgGround.ignoresSafeArea(.container, edges: [])
 
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        Text(screenText)
-                            .font(.system(size: 13, design: .monospaced))
-                            .foregroundColor(textInk)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .id("bottom")
-                    }
-                    .onChange(of: screenText) { _ in
-                        proxy.scrollTo("bottom", anchor: .bottom)
-                    }
-                }
+                TerminalTextView(
+                    text: tab.screenText,
+                    cols: TerminalTab.cols,
+                    textColor: UIColor(textInk),
+                    linkColor: UIColor(accent),
+                    onTap: { keyboardFocused = true }
+                )
 
                 // Direct hidden key capture tied to canvas tap (no chat box UI)
-                TextField("", text: $currentLine)
+                TextField("", text: $tab.currentLine)
                     .focused($keyboardFocused)
                     .autocorrectionDisabled(true)
                     .textInputAutocapitalization(.never)
                     .opacity(0.01)
                     .frame(width: 1, height: 1)
-                    .onChange(of: currentLine) { newVal in
+                    .onChange(of: tab.currentLine) { newVal in
                         if ctrlArmed, let first = newVal.last {
                             ctrlArmed = false
                             handleCtrlChar(first)
-                            currentLine = ""
+                            tab.currentLine = ""
                             return
                         }
                         redrawPromptLine()
@@ -68,12 +104,8 @@ struct TerminalScreenView: View {
                         submitLine()
                     }
             }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                keyboardFocused = true
-            }
 
-            if let warn = safetyWarning {
+            if let warn = tab.safetyWarning {
                 Text("SAFETY: \(warn.title). \(warn.detail)")
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundColor(dangerInk)
@@ -83,10 +115,10 @@ struct TerminalScreenView: View {
                     .background(dangerBg)
             }
 
-            if !suggestions.isEmpty {
+            if !tab.suggestions.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(suggestions.prefix(4)) { item in
+                        ForEach(tab.suggestions.prefix(4)) { item in
                             Button {
                                 applySuggestion(item)
                             } label: {
@@ -112,8 +144,10 @@ struct TerminalScreenView: View {
         }
         .background(bgGround)
         .onAppear {
-            bridge.feed("segoro ~ $ ")
-            syncView()
+            keyboardFocused = true
+        }
+        .onChange(of: tab.id) { _ in
+            ctrlArmed = false
             keyboardFocused = true
         }
     }
@@ -127,9 +161,19 @@ struct TerminalScreenView: View {
                 .font(.system(size: 13, design: .monospaced))
                 .foregroundColor(textInk)
             Spacer()
+            Button("+", action: onNewTab)
+                .accessibilityLabel("New tab")
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundColor(textInk)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(bgKey)
+                .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color(red: 51/255, green: 51/255, blue: 51/255), lineWidth: 1))
+                .cornerRadius(4)
+
             Button("Paste") {
                 if let str = UIPasteboard.general.string, !str.isEmpty {
-                    currentLine.append(str.replacingOccurrences(of: "\n", with: " "))
+                    tab.currentLine.append(str.replacingOccurrences(of: "\n", with: " "))
                     redrawPromptLine()
                     refreshAutocomplete()
                 }
@@ -158,6 +202,59 @@ struct TerminalScreenView: View {
         .background(bgChrome)
     }
 
+    /// Hidden while only one tab is open.
+    private var tabStrip: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(Array(tabIDs.enumerated()), id: \.element) { index, id in
+                        tabChip(number: index + 1, id: id)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+            }
+            .onAppear { proxy.scrollTo(tab.id) }
+            .onChange(of: tab.id) { id in
+                withAnimation { proxy.scrollTo(id) }
+            }
+        }
+        .background(bgChrome)
+    }
+
+    private func tabChip(number: Int, id: UUID) -> some View {
+        let active = id == tab.id
+        return HStack(spacing: 0) {
+            Button {
+                onSelectTab(id)
+            } label: {
+                Text("\(number) sh")
+                    .foregroundColor(active ? textInk : textSecondary)
+                    .padding(.leading, 12)
+                    .padding(.trailing, active ? 4 : 12)
+                    .padding(.vertical, 8)
+            }
+            .accessibilityLabel("Tab \(number)")
+            .accessibilityAddTraits(active ? .isSelected : [])
+            // Only the active tab can be closed, so switching never closes one by mis-tap
+            if active {
+                Button {
+                    onCloseTab(id)
+                } label: {
+                    Text("×")
+                        .foregroundColor(textSecondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                }
+                .accessibilityLabel("Close tab \(number)")
+            }
+        }
+        .font(.system(size: 12, design: .monospaced))
+        .background(bgKey)
+        .overlay(RoundedRectangle(cornerRadius: 4).stroke(active ? accent : lineHair, lineWidth: 1))
+        .cornerRadius(4)
+    }
+
     private var keyBar: some View {
         let keys = ["ESC", "TAB", "CTRL", "^C", "←", "↓", "↑", "→"]
         return HStack(spacing: 4) {
@@ -184,50 +281,46 @@ struct TerminalScreenView: View {
         .background(bgChrome)
     }
 
-    private func syncView() {
-        screenText = bridge.visibleText() + "█"
-    }
-
     private func redrawPromptLine() {
-        bridge.feed("\r\u{1B}[2Ksegoro ~ $ \(currentLine)")
-        syncView()
+        tab.bridge.feed("\r\u{1B}[2Ksegoro ~ $ \(tab.currentLine)")
+        tab.syncView()
     }
 
     private func clearScreen() {
-        bridge.clear()
-        currentLine = ""
-        suggestions = []
-        safetyWarning = nil
-        bridge.feed("segoro ~ $ ")
-        syncView()
+        tab.bridge.clear()
+        tab.currentLine = ""
+        tab.suggestions = []
+        tab.safetyWarning = nil
+        tab.bridge.feed("segoro ~ $ ")
+        tab.syncView()
     }
 
     private func refreshAutocomplete() {
-        guard !currentLine.trimmingCharacters(in: .whitespaces).isEmpty,
-              let res = bridge.autocomplete(for: currentLine) else {
-            suggestions = []
-            safetyWarning = nil
+        guard !tab.currentLine.trimmingCharacters(in: .whitespaces).isEmpty,
+              let res = tab.bridge.autocomplete(for: tab.currentLine) else {
+            tab.suggestions = []
+            tab.safetyWarning = nil
             return
         }
-        suggestions = res.suggestions
-        safetyWarning = res.safety_warning
+        tab.suggestions = res.suggestions
+        tab.safetyWarning = res.safety_warning
     }
 
     private func applySuggestion(_ item: AutocompleteItem) {
-        let dropCount = min(item.erase_chars, currentLine.count)
-        let kept = String(currentLine.dropLast(dropCount))
-        currentLine = "\(kept)\(item.replacement) "
+        let dropCount = min(item.erase_chars, tab.currentLine.count)
+        let kept = String(tab.currentLine.dropLast(dropCount))
+        tab.currentLine = "\(kept)\(item.replacement) "
         redrawPromptLine()
         refreshAutocomplete()
     }
 
     private func submitLine() {
-        let cmd = currentLine.trimmingCharacters(in: .whitespacesAndNewlines)
-        currentLine = ""
-        historyIdx = -1
-        suggestions = []
-        safetyWarning = nil
-        bridge.feed("\r\n")
+        let cmd = tab.currentLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        tab.currentLine = ""
+        tab.historyIdx = -1
+        tab.suggestions = []
+        tab.safetyWarning = nil
+        tab.bridge.feed("\r\n")
 
         if !cmd.isEmpty {
             if history.last != cmd {
@@ -238,25 +331,25 @@ struct TerminalScreenView: View {
                 clearScreen()
                 return
             } else if cmd == "help" {
-                bridge.feed("Commands: clear, help. Rust autocomplete + safety guard active.\r\n")
+                tab.bridge.feed("Commands: clear, help. Rust autocomplete + safety guard active.\r\n")
             } else {
-                bridge.feed("Validated by segoro_core: \(cmd)\r\n")
+                tab.bridge.feed("Validated by segoro_core: \(cmd)\r\n")
             }
         }
-        bridge.feed("segoro ~ $ ")
-        syncView()
+        tab.bridge.feed("segoro ~ $ ")
+        tab.syncView()
         keyboardFocused = true
     }
 
     private func handleCtrlChar(_ ch: Character) {
         switch ch.lowercased() {
         case "c":
-            bridge.feed("^C\r\nsegoro ~ $ ")
-            syncView()
+            tab.bridge.feed("^C\r\nsegoro ~ $ ")
+            tab.syncView()
         case "l":
             clearScreen()
         case "u":
-            currentLine = ""
+            tab.currentLine = ""
             redrawPromptLine()
         default:
             break
@@ -266,20 +359,20 @@ struct TerminalScreenView: View {
     private func handleKeyTap(_ label: String) {
         switch label {
         case "ESC":
-            currentLine = ""
+            tab.currentLine = ""
             redrawPromptLine()
         case "TAB":
-            if let first = suggestions.first {
+            if let first = tab.suggestions.first {
                 applySuggestion(first)
             }
         case "CTRL":
             ctrlArmed.toggle()
         case "^C":
-            currentLine = ""
-            suggestions = []
-            safetyWarning = nil
-            bridge.feed("^C\r\nsegoro ~ $ ")
-            syncView()
+            tab.currentLine = ""
+            tab.suggestions = []
+            tab.safetyWarning = nil
+            tab.bridge.feed("^C\r\nsegoro ~ $ ")
+            tab.syncView()
         case "↑":
             stepHistory(-1)
         case "↓":
@@ -291,16 +384,16 @@ struct TerminalScreenView: View {
 
     private func stepHistory(_ delta: Int) {
         guard !history.isEmpty else { return }
-        if historyIdx == -1 {
-            historyIdx = delta < 0 ? history.count - 1 : -1
+        if tab.historyIdx == -1 {
+            tab.historyIdx = delta < 0 ? history.count - 1 : -1
         } else {
-            historyIdx = max(0, min(history.count, historyIdx + delta))
+            tab.historyIdx = max(0, min(history.count, tab.historyIdx + delta))
         }
-        if historyIdx >= 0 && historyIdx < history.count {
-            currentLine = history[historyIdx]
+        if tab.historyIdx >= 0 && tab.historyIdx < history.count {
+            tab.currentLine = history[tab.historyIdx]
         } else {
-            historyIdx = -1
-            currentLine = ""
+            tab.historyIdx = -1
+            tab.currentLine = ""
         }
         redrawPromptLine()
     }
