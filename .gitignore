@@ -21,6 +21,7 @@ app/mobile/ios-app/*.xcodeproj/
 app/mobile/ios-app/*.ipa
 
 # Local workspace scratch / investigation / logs (never commit)
+graphify-out/
 build-activity.log
 capture/
 checks/
