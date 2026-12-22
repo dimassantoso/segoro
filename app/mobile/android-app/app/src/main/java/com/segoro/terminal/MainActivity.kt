@@ -27,8 +27,11 @@ import java.util.concurrent.atomic.AtomicReference
  * True mobile terminal screen powered by Rust `segoro_core` VT100 emulator + autocomplete.
  * Full-screen #000000 canvas with direct keyboard input, minimal 40dp top bar, and a single
  * compact terminal keybar (ESC, TAB, CTRL, ^C, arrows).
+ *
+ * Each [TerminalTab] owns its own emulator, local shell and SSH connection; input and rendering
+ * always go to [activeTab] while background tabs keep running.
  */
-class MainActivity : Activity(), SessionListener, TerminalInputListener {
+class MainActivity : Activity(), TerminalInputListener {
     companion object {
         init {
             System.loadLibrary("segoro_core")
@@ -66,12 +69,12 @@ class MainActivity : Activity(), SessionListener, TerminalInputListener {
     private external fun nativeAutocompleteJson(handle: Long, line: String): String
 
     private val rustLock = Any()
-    private var rustHandle: Long = 0L
-    private lateinit var sessionManager: TerminalSessionManager
+    private val tabs = ArrayList<TerminalTab>()
+    @Volatile private lateinit var activeTab: TerminalTab
 
-    private val localLine = StringBuilder()
-    private val commandHistory = ArrayList<String>()
-    private var historyIndex = -1
+    private val sessionManager: TerminalSessionManager get() = activeTab.sessionManager
+    private val localLine: StringBuilder get() = activeTab.localLine
+    private val commandHistory = ArrayList<String>() // shared by all tabs
     private var ctrlArmed = false
 
     private val renderPending = AtomicBoolean(false)
@@ -81,6 +84,8 @@ class MainActivity : Activity(), SessionListener, TerminalInputListener {
     private lateinit var sshBtn: TextView
     private lateinit var terminalView: TerminalCanvasView
     private lateinit var safetyBar: TextView
+    private lateinit var tabScroll: HorizontalScrollView
+    private lateinit var tabRow: LinearLayout
     private lateinit var suggestScroll: HorizontalScrollView
     private lateinit var suggestRow: LinearLayout
     private lateinit var ctrlKeyView: TextView
@@ -101,9 +106,6 @@ class MainActivity : Activity(), SessionListener, TerminalInputListener {
 
         window.statusBarColor = BG_CHROME
         window.navigationBarColor = BG_CHROME
-
-        rustHandle = nativeCreate(52, 24)
-        sessionManager = TerminalSessionManager(filesDir, this)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -138,6 +140,22 @@ class MainActivity : Activity(), SessionListener, TerminalInputListener {
         }
         topBar.addView(sessionTitle, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
 
+        val newTabBtn = TextView(this).apply {
+            text = "+"
+            contentDescription = "New tab"
+            setTextColor(TEXT_INK)
+            typeface = Typeface.MONOSPACE
+            textSize = 12f
+            gravity = Gravity.CENTER
+            background = flatBox(BG_KEY, 4, LINE_CONTROL)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setOnClickListener { openTab() }
+        }
+        topBar.addView(newTabBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            marginStart = dp(8)
+            marginEnd = dp(8)
+        })
+
         val pasteBtn = TextView(this).apply {
             text = "Paste"
             setTextColor(TEXT_SECONDARY)
@@ -171,6 +189,20 @@ class MainActivity : Activity(), SessionListener, TerminalInputListener {
         topBar.addView(sshBtn)
         root.addView(topBar, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         root.addView(View(this).apply { setBackgroundColor(LINE_HAIR) }, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(1)))
+
+        // --- Tab Strip (hidden while only one tab is open) ---
+        tabRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }
+        tabScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            setBackgroundColor(BG_CHROME)
+            addView(tabRow)
+        }
+        root.addView(tabScroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         // --- Full-Screen Terminal Canvas ---
         terminalView = TerminalCanvasView(this, this)
@@ -236,16 +268,114 @@ class MainActivity : Activity(), SessionListener, TerminalInputListener {
         setContentView(root)
 
         // Start in local shell with a clean prompt right on the canvas
-        writeLocalPrompt(freshLine = false)
-        sessionManager.startLocalShell()
+        openTab()
         terminalView.post { terminalView.focusAndShowKeyboard() }
+    }
+
+    // --- Tabs (main thread only) ---
+
+    private fun openTab() {
+        val cols = terminalView.currentCols()
+        val rows = terminalView.currentRows()
+        val tab = TerminalTab(nativeCreate(cols, rows))
+        tab.sessionManager.resizePty(cols, rows)
+        tabs.add(tab)
+        writeLocalPrompt(freshLine = false, tab = tab)
+        tab.sessionManager.startLocalShell()
+        selectTab(tab)
+    }
+
+    private fun selectTab(tab: TerminalTab) {
+        activeTab = tab
+        setCtrlArmed(false)
+        terminalView.resetScroll()
+        refreshLocalSuggestions()
+        refreshChrome()
+        scheduleRender()
+    }
+
+    private fun closeTab(tab: TerminalTab) {
+        val idx = tabs.indexOf(tab)
+        if (idx < 0 || tabs.size <= 1) return
+        tabs.removeAt(idx)
+        tab.close()
+        if (tab === activeTab) {
+            selectTab(tabs[idx.coerceAtMost(tabs.size - 1)])
+        } else {
+            refreshChrome()
+        }
+    }
+
+    /** Sync the top bar and tab strip with the active tab. */
+    private fun refreshChrome() {
+        val label = activeTab.sshLabel
+        (statusDot.background as? GradientDrawable)?.setColor(if (label != null) STATUS_LIVE else STATUS_IDLE)
+        sessionTitle.text = label ?: "segoro ~"
+        sshBtn.text = if (label != null) "Disconnect" else "SSH"
+        sshBtn.setTextColor(if (label != null) DANGER_INK else TEXT_INK)
+
+        tabRow.removeAllViews()
+        tabScroll.visibility = if (tabs.size > 1) View.VISIBLE else View.GONE
+        if (tabs.size <= 1) return
+        tabs.forEachIndexed { i, tab ->
+            val lp = LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                if (i > 0) marginStart = dp(6)
+            }
+            tabRow.addView(buildTabChip(i + 1, tab), lp)
+        }
+        // Child positions are only known after layout
+        tabScroll.post {
+            val chip = tabRow.getChildAt(tabs.indexOf(activeTab)) ?: return@post
+            if (chip.left < tabScroll.scrollX || chip.right > tabScroll.scrollX + tabScroll.width) {
+                tabScroll.smoothScrollTo(chip.left - dp(8), 0)
+            }
+        }
+    }
+
+    private fun buildTabChip(number: Int, tab: TerminalTab): View {
+        val active = tab === activeTab
+        val name = tab.sshLabel ?: "sh"
+        val chip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = flatBox(BG_KEY, 4, if (active) ACCENT else LINE_HAIR)
+        }
+        chip.addView(TextView(this).apply {
+            text = "$number $name"
+            contentDescription = "Tab $number, $name"
+            isSelected = active
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(
+                when {
+                    tab.sshLabel != null -> STATUS_LIVE
+                    active -> TEXT_INK
+                    else -> TEXT_SECONDARY
+                }
+            )
+            setPadding(dp(12), dp(8), dp(if (active) 4 else 12), dp(8))
+            setOnClickListener { if (tab !== activeTab) selectTab(tab) }
+        })
+        // Only the active tab can be closed, so switching never closes a session by mis-tap
+        if (active) {
+            chip.addView(TextView(this).apply {
+                text = "×"
+                contentDescription = "Close tab $number"
+                textSize = 14f
+                typeface = Typeface.MONOSPACE
+                setTextColor(TEXT_SECONDARY)
+                gravity = Gravity.CENTER
+                setPadding(dp(12), 0, dp(12), 0)
+                setOnClickListener { closeTab(tab) }
+            }, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+        }
+        return chip
     }
 
     // --- Local Prompt Rendering directly into Rust VT100 Emulator ---
 
-    private fun writeLocalPrompt(freshLine: Boolean) {
+    private fun writeLocalPrompt(freshLine: Boolean, tab: TerminalTab = activeTab) {
         val prefix = if (freshLine) "\r\n" else ""
-        feedEmulator("${prefix}\u001B[38;2;142;142;142msegoro ~ $\u001B[0m ")
+        feedEmulator("${prefix}\u001B[38;2;142;142;142msegoro ~ $\u001B[0m ", tab)
     }
 
     private fun redrawLocalLine() {
@@ -253,14 +383,14 @@ class MainActivity : Activity(), SessionListener, TerminalInputListener {
         refreshLocalSuggestions()
     }
 
-    private fun feedEmulator(text: String) {
+    private fun feedEmulator(text: String, tab: TerminalTab = activeTab) {
         if (text.isEmpty()) return
         synchronized(rustLock) {
-            if (rustHandle != 0L) {
-                nativeFeedText(rustHandle, text)
+            if (tab.rustHandle != 0L) {
+                nativeFeedText(tab.rustHandle, text)
             }
         }
-        scheduleRender()
+        if (::activeTab.isInitialized && tab === activeTab) scheduleRender()
     }
 
     private fun scheduleRender() {
@@ -268,7 +398,8 @@ class MainActivity : Activity(), SessionListener, TerminalInputListener {
         runOnUiThread {
             renderPending.set(false)
             val encoded = synchronized(rustLock) {
-                if (rustHandle == 0L) "" else nativeRenderFrame(rustHandle, terminalView.currentScrollBack())
+                val handle = activeTab.rustHandle
+                if (handle == 0L) "" else nativeRenderFrame(handle, terminalView.currentScrollBack())
             }
             if (encoded.isNotEmpty()) {
                 terminalView.updateFrame(encoded)
@@ -355,7 +486,7 @@ class MainActivity : Activity(), SessionListener, TerminalInputListener {
 
         val cmd = localLine.toString().trim()
         localLine.setLength(0)
-        historyIndex = -1
+        activeTab.historyIndex = -1
         hideLocalSuggestions()
         feedEmulator("\r\n")
 
@@ -444,11 +575,11 @@ class MainActivity : Activity(), SessionListener, TerminalInputListener {
 
     override fun onGridResize(cols: Int, rows: Int) {
         synchronized(rustLock) {
-            if (rustHandle != 0L) {
-                nativeResize(rustHandle, cols, rows)
+            for (tab in tabs) {
+                if (tab.rustHandle != 0L) nativeResize(tab.rustHandle, cols, rows)
             }
         }
-        sessionManager.resizePty(cols, rows)
+        for (tab in tabs) tab.sessionManager.resizePty(cols, rows)
         scheduleRender()
     }
 
@@ -478,24 +609,25 @@ class MainActivity : Activity(), SessionListener, TerminalInputListener {
 
     private fun stepHistory(delta: Int) {
         if (commandHistory.isEmpty()) return
-        historyIndex = if (historyIndex == -1) {
+        val tab = activeTab
+        tab.historyIndex = if (tab.historyIndex == -1) {
             if (delta < 0) commandHistory.size - 1 else -1
         } else {
-            (historyIndex + delta).coerceIn(0, commandHistory.size)
+            (tab.historyIndex + delta).coerceIn(0, commandHistory.size)
         }
         localLine.setLength(0)
-        if (historyIndex in commandHistory.indices) {
-            localLine.append(commandHistory[historyIndex])
+        if (tab.historyIndex in commandHistory.indices) {
+            localLine.append(commandHistory[tab.historyIndex])
         } else {
-            historyIndex = -1
+            tab.historyIndex = -1
         }
         redrawLocalLine()
     }
 
     private fun clearScreen() {
         synchronized(rustLock) {
-            if (rustHandle != 0L) {
-                nativeClear(rustHandle)
+            if (activeTab.rustHandle != 0L) {
+                nativeClear(activeTab.rustHandle)
             }
         }
         terminalView.resetScroll()
@@ -516,7 +648,7 @@ class MainActivity : Activity(), SessionListener, TerminalInputListener {
 
     private fun copyVisibleText() {
         val text = synchronized(rustLock) {
-            if (rustHandle == 0L) "" else nativeVisibleText(rustHandle)
+            if (activeTab.rustHandle == 0L) "" else nativeVisibleText(activeTab.rustHandle)
         }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         cm.setPrimaryClip(ClipData.newPlainText("Segoro Terminal", text))
@@ -543,7 +675,7 @@ class MainActivity : Activity(), SessionListener, TerminalInputListener {
             return
         }
         val jsonStr = synchronized(rustLock) {
-            if (rustHandle == 0L) null else nativeAutocompleteJson(rustHandle, line)
+            if (activeTab.rustHandle == 0L) null else nativeAutocompleteJson(activeTab.rustHandle, line)
         } ?: return
 
         val json = runCatching { JSONObject(jsonStr) }.getOrNull() ?: return
@@ -687,117 +819,126 @@ class MainActivity : Activity(), SessionListener, TerminalInputListener {
             .show()
     }
 
-    // --- SessionListener callbacks ---
+    // --- One terminal tab: emulator + shell/SSH session + pending input line ---
 
-    override fun onTerminalBytes(utf8Chunk: String, isSshStream: Boolean) {
-        feedEmulator(utf8Chunk)
-    }
+    private inner class TerminalTab(var rustHandle: Long) : SessionListener {
+        val sessionManager = TerminalSessionManager(filesDir, this)
+        val localLine = StringBuilder()
+        var historyIndex = -1
+        var sshLabel: String? = null
+        @Volatile private var closed = false
 
-    override fun onLocalCommandFinished() {
-        if (!sessionManager.isSshConnected) {
-            writeLocalPrompt(freshLine = false)
-        }
-    }
-
-    override fun onStatusChanged(connectedSshLabel: String?) {
-        if (connectedSshLabel != null) {
-            // Clear synchronously BEFORE the SSH read loop starts so MOTD/prompt is never wiped
+        fun close() {
+            closed = true
+            sessionManager.shutdown()
             synchronized(rustLock) {
-                if (rustHandle != 0L) nativeClear(rustHandle)
+                if (rustHandle != 0L) {
+                    nativeDestroy(rustHandle)
+                    rustHandle = 0L
+                }
             }
         }
-        runOnUiThread {
+
+        override fun onTerminalBytes(utf8Chunk: String, isSshStream: Boolean) {
+            feedEmulator(utf8Chunk, this)
+        }
+
+        override fun onLocalCommandFinished() {
+            if (!sessionManager.isSshConnected) {
+                writeLocalPrompt(freshLine = false, tab = this)
+            }
+        }
+
+        override fun onStatusChanged(connectedSshLabel: String?) {
             if (connectedSshLabel != null) {
-                (statusDot.background as? GradientDrawable)?.setColor(STATUS_LIVE)
-                sessionTitle.text = connectedSshLabel
-                sshBtn.text = "Disconnect"
-                sshBtn.setTextColor(DANGER_INK)
-                hideLocalSuggestions()
-                terminalView.resetScroll()
-                scheduleRender()
-                terminalView.focusAndShowKeyboard()
-            } else {
-                (statusDot.background as? GradientDrawable)?.setColor(STATUS_IDLE)
-                sessionTitle.text = "segoro ~"
-                sshBtn.text = "SSH"
-                sshBtn.setTextColor(TEXT_INK)
+                // Clear synchronously BEFORE the SSH read loop starts so MOTD/prompt is never wiped
+                synchronized(rustLock) {
+                    if (rustHandle != 0L) nativeClear(rustHandle)
+                }
+            }
+            runOnUiThread {
+                if (closed) return@runOnUiThread
+                sshLabel = connectedSshLabel
                 localLine.setLength(0)
-                writeLocalPrompt(freshLine = true)
+                if (connectedSshLabel == null) {
+                    writeLocalPrompt(freshLine = true, tab = this)
+                }
+                refreshChrome()
+                if (connectedSshLabel != null && this === activeTab) {
+                    hideLocalSuggestions()
+                    terminalView.resetScroll()
+                    scheduleRender()
+                    terminalView.focusAndShowKeyboard()
+                }
             }
         }
-    }
 
-    override fun onConfirmHostKey(message: String): Boolean {
-        val result = AtomicBoolean(false)
-        val latch = CountDownLatch(1)
-        runOnUiThread {
-            if (isFinishing || isDestroyed) {
-                latch.countDown()
-                return@runOnUiThread
+        override fun onConfirmHostKey(message: String): Boolean {
+            val result = AtomicBoolean(false)
+            val latch = CountDownLatch(1)
+            runOnUiThread {
+                if (closed || isFinishing || isDestroyed) {
+                    latch.countDown()
+                    return@runOnUiThread
+                }
+                AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle("Verify SSH Host Key")
+                    .setMessage(message)
+                    .setCancelable(false)
+                    .setPositiveButton("Trust") { _, _ ->
+                        result.set(true)
+                        latch.countDown()
+                    }
+                    .setNegativeButton("Cancel") { _, _ ->
+                        result.set(false)
+                        latch.countDown()
+                    }
+                    .show()
             }
-            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle("Verify SSH Host Key")
-                .setMessage(message)
-                .setCancelable(false)
-                .setPositiveButton("Trust") { _, _ ->
-                    result.set(true)
-                    latch.countDown()
-                }
-                .setNegativeButton("Cancel") { _, _ ->
-                    result.set(false)
-                    latch.countDown()
-                }
-                .show()
+            runCatching { latch.await() }
+            return result.get()
         }
-        runCatching { latch.await() }
-        return result.get()
-    }
 
-    override fun onPromptSecret(title: String, prompt: String): String? {
-        val answer = AtomicReference<String?>(null)
-        val latch = CountDownLatch(1)
-        runOnUiThread {
-            if (isFinishing || isDestroyed) {
-                latch.countDown()
-                return@runOnUiThread
-            }
-            val field = EditText(this).apply {
-                isSingleLine = true
-                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                hint = "Password"
-            }
-            val wrap = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(20), dp(8), dp(20), dp(4))
-                addView(field)
-            }
-            AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                .setTitle(title)
-                .setMessage(prompt)
-                .setView(wrap)
-                .setCancelable(false)
-                .setPositiveButton("Connect") { _, _ ->
-                    answer.set(field.text.toString())
+        override fun onPromptSecret(title: String, prompt: String): String? {
+            val answer = AtomicReference<String?>(null)
+            val latch = CountDownLatch(1)
+            runOnUiThread {
+                if (closed || isFinishing || isDestroyed) {
                     latch.countDown()
+                    return@runOnUiThread
                 }
-                .setNegativeButton("Cancel") { _, _ ->
-                    answer.set(null)
-                    latch.countDown()
+                val field = EditText(this@MainActivity).apply {
+                    isSingleLine = true
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    hint = "Password"
                 }
-                .show()
+                val wrap = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(20), dp(8), dp(20), dp(4))
+                    addView(field)
+                }
+                AlertDialog.Builder(this@MainActivity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle(title)
+                    .setMessage(prompt)
+                    .setView(wrap)
+                    .setCancelable(false)
+                    .setPositiveButton("Connect") { _, _ ->
+                        answer.set(field.text.toString())
+                        latch.countDown()
+                    }
+                    .setNegativeButton("Cancel") { _, _ ->
+                        answer.set(null)
+                        latch.countDown()
+                    }
+                    .show()
+            }
+            runCatching { latch.await() }
+            return answer.get()
         }
-        runCatching { latch.await() }
-        return answer.get()
     }
 
     override fun onDestroy() {
-        sessionManager.shutdown()
-        synchronized(rustLock) {
-            if (rustHandle != 0L) {
-                nativeDestroy(rustHandle)
-                rustHandle = 0L
-            }
-        }
+        tabs.forEach { it.close() }
         super.onDestroy()
     }
 }
