@@ -137,6 +137,7 @@ class TerminalSessionManager(
     @Volatile private var sshIn: OutputStream? = null
     @Volatile private var sshLabel: String? = null
     @Volatile private var connecting = false
+    @Volatile private var closed = false
     @Volatile private var ptyCols = 52
     @Volatile private var ptyRows = 24
 
@@ -145,6 +146,7 @@ class TerminalSessionManager(
 
     fun startLocalShell() {
         stopLocalShell()
+        if (closed) return
         ioExecutor.execute {
             try {
                 val pb = ProcessBuilder("/system/bin/sh")
@@ -157,6 +159,10 @@ class TerminalSessionManager(
                 val proc = pb.start()
                 localProcess = proc
                 localIn = proc.outputStream
+                if (closed) { // Tab closed while the shell was starting
+                    stopLocalShell()
+                    return@execute
+                }
 
                 val reader = proc.inputStream
                 val buf = ByteArray(4096)
@@ -353,6 +359,7 @@ class TerminalSessionManager(
                 sshSession = session
                 sshChannel = channel
                 sshIn = output
+                if (closed) throw IllegalStateException("Session closed")
                 sshLabel = target.display()
                 connecting = false
                 listener.onStatusChanged(sshLabel)
@@ -400,10 +407,11 @@ class TerminalSessionManager(
         sshIn = null
         sshLabel = null
         if (ch != null || sess != null) {
-            ioExecutor.execute {
+            // Own thread: shutdown() interrupts ioExecutor before a queued disconnect could finish
+            Thread {
                 runCatching { ch?.disconnect() }
                 runCatching { sess?.disconnect() }
-            }
+            }.start()
             listener.onStatusChanged(null)
             if (!silent && label != null) {
                 listener.onTerminalBytes("\r\n[ssh] Disconnected from $label.\r\n", isSshStream = false)
@@ -419,6 +427,7 @@ class TerminalSessionManager(
     }
 
     fun shutdown() {
+        closed = true
         disconnectSsh(silent = true)
         stopLocalShell()
         ioExecutor.shutdownNow()
