@@ -3,22 +3,23 @@
 ._*
 
 # Rust build artifacts
-app/target/
+target/
 
 # Android / Docker local build artifacts & caches
-app/mobile/.docker-cache/
-app/mobile/dist/
-app/mobile/*.apk
-app/mobile/android-app/.gradle/
-app/mobile/android-app/local.properties
-app/mobile/android-app/app/build/
-app/mobile/android-app/app/src/main/jniLibs/
+.docker-cache/
+dist/
+build/
+clients/android/.gradle/
+clients/android/local.properties
+clients/android/app/build/
+clients/android/app/src/main/jniLibs/
 
 # iOS local build artifacts
-app/mobile/ios-framework/
-app/mobile/ios-app/build/
-app/mobile/ios-app/*.xcodeproj/
-app/mobile/ios-app/*.ipa
+clients/ios/build/
+clients/ios/*.xcodeproj/
+clients/ios/*.ipa
+clients/ios/release-artifacts/
+release-artifacts/
 
 # Local workspace scratch / investigation / logs (never commit)
 graphify-out/

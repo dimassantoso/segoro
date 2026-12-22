@@ -1,0 +1,87 @@
+package com.segoro.terminal.session
+
+import com.segoro.terminal.core.NativeBridge
+import java.io.File
+
+interface TabEventCallback {
+    fun onTabBytes(tab: TerminalTab, utf8Chunk: String)
+    fun onTabLocalCommandFinished(tab: TerminalTab)
+    fun onTabSshStatusChanged(tab: TerminalTab, connectedSshLabel: String?, endMessage: String?)
+    fun onTabConfirmHostKey(tab: TerminalTab, message: String): Boolean
+    fun onTabPromptSecret(tab: TerminalTab, title: String, prompt: String): String?
+}
+
+/**
+ * Owns one terminal tab: its Rust VT100 emulator handle, local/SSH session manager,
+ * and pending local input buffer.
+ */
+class TerminalTab(
+    appFilesDir: File,
+    cols: Int,
+    rows: Int,
+    private val callback: TabEventCallback
+) : SessionListener {
+    @Volatile var rustHandle: Long = NativeBridge.create(cols, rows)
+        private set
+
+    val sessionManager = TerminalSessionManager(appFilesDir, this)
+    val localLine = StringBuilder()
+    var historyIndex = -1
+    var sshLabel: String? = null
+
+    @Volatile var isClosed: Boolean = false
+        private set
+
+    init {
+        sessionManager.resizePty(cols, rows)
+    }
+
+    fun feed(text: String) {
+        NativeBridge.feedText(rustHandle, text)
+    }
+
+    fun resize(cols: Int, rows: Int) {
+        NativeBridge.resize(rustHandle, cols, rows)
+        sessionManager.resizePty(cols, rows)
+    }
+
+    fun clear() {
+        NativeBridge.clear(rustHandle)
+    }
+
+    fun renderFrame(scrollBack: Int): String = NativeBridge.renderFrame(rustHandle, scrollBack)
+
+    fun visibleText(): String = NativeBridge.visibleText(rustHandle)
+
+    fun autocompleteJson(line: String): String? = NativeBridge.autocompleteJson(rustHandle, line)
+
+    fun close() {
+        isClosed = true
+        sessionManager.shutdown()
+        val handle = rustHandle
+        rustHandle = 0L
+        NativeBridge.destroy(handle)
+    }
+
+    override fun onTerminalBytes(utf8Chunk: String, isSshStream: Boolean) {
+        callback.onTabBytes(this, utf8Chunk)
+    }
+
+    override fun onLocalCommandFinished() {
+        callback.onTabLocalCommandFinished(this)
+    }
+
+    override fun onStatusChanged(connectedSshLabel: String?, endMessage: String?) {
+        if (connectedSshLabel != null) {
+            // Clear synchronously BEFORE the SSH read loop starts so MOTD/prompt is never wiped.
+            clear()
+        }
+        callback.onTabSshStatusChanged(this, connectedSshLabel, endMessage)
+    }
+
+    override fun onConfirmHostKey(message: String): Boolean =
+        callback.onTabConfirmHostKey(this, message)
+
+    override fun onPromptSecret(title: String, prompt: String): String? =
+        callback.onTabPromptSecret(this, title, prompt)
+}
