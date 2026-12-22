@@ -6,7 +6,7 @@ A minimal terminal built on a zero-dependency Rust VT100/xterm-256color core (`s
 
 | Platform | Artifact | Capabilities |
 | --- | --- | --- |
-| **Android** (API 26+, `arm64-v8a`) | `segoro-terminal.apk` | Full-screen `#000000` VT100 canvas, direct keyboard input, local `/system/bin/sh`, interactive SSH (Ed25519 / RSA-SHA2, password & PEM/OpenSSH key auth, TOFU `known_hosts`), touch keybar (`ESC`, `TAB`, sticky `CTRL`, `^C`, arrows), swipe scrollback, multiple tabs (each with its own shell or SSH session), Rust autocomplete & safety guard. |
+| **Android** (API 26+, `arm64-v8a`) | `segoro-terminal.apk` | Full-screen `#000000` VT100 canvas, direct keyboard input, local `/system/bin/sh`, interactive SSH (Ed25519 / RSA-SHA2, password & PEM/OpenSSH key auth, TOFU `known_hosts`), touch keybar (`ESC`, `TAB`, sticky `CTRL`, `^C`, arrows), swipe scrollback, text selection, tappable links, multiple tabs (each with its own shell or SSH session), SSH that stays connected in the background, Rust autocomplete & safety guard. |
 | **iOS** (iOS 16+) | `Segoro-ios-unsigned.ipa`, `SegoroCore.xcframework.zip` | SwiftUI terminal shell linked against `SegoroCore.xcframework` with Rust VT100 buffer, autocomplete, and safety guard. Unsigned `.ipa` for sideloading via AltStore, SideStore, or Sideloadly (or build and sign with Xcode). |
 | **Desktop** (macOS / Linux) | `segoro-terminal` | Lightweight `eframe`/`winit` terminal with native Unix PTY (`openpty`), profiles, and SSH launcher. |
 

@@ -265,6 +265,12 @@ impl TerminalEmulator {
     }
 
     fn process_byte(&mut self, b: u8) {
+        // CAN / SUB abort any escape sequence or partial UTF-8 character
+        if b == 0x18 || b == 0x1A {
+            self.state = ParseState::Normal;
+            self.utf8_buf.clear();
+            return;
+        }
         match self.state {
             ParseState::Normal => {
                 if !self.utf8_buf.is_empty() {
@@ -554,7 +560,14 @@ impl TerminalEmulator {
     }
 
     fn handle_csi(&mut self, params_raw: &str, final_ch: char) {
+        // `>`, `<` and `=` (and `?` outside modes/erase) mark different commands that share a final
+        // byte, e.g. kitty keyboard `CSI > 1 u` is not "restore cursor" and `CSI > 4 ; 2 m` is not SGR.
         let is_private = params_raw.starts_with('?');
+        if params_raw.starts_with(['>', '<', '='])
+            || (is_private && !matches!(final_ch, 'h' | 'l' | 'J' | 'K'))
+        {
+            return;
+        }
         let cleaned = params_raw.trim_start_matches(['?', '>', '!', '=']);
         let params: Vec<u16> = if cleaned.is_empty() {
             Vec::new()
@@ -840,6 +853,29 @@ impl TerminalEmulator {
             }
             i += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_csi_does_not_move_cursor_or_change_style() {
+        let mut emu = TerminalEmulator::new(40, 10);
+        emu.feed(b"one\r\ntwo\x1b[>1u\x1b[<u\x1b[?u\x1b[=1;1u\x1b[>4;2m\x1b[?1;2r");
+        assert_eq!((emu.cursor_row, emu.cursor_col), (1, 3));
+        assert!(!emu.attrs.underline && !emu.attrs.dim);
+        // Plain save / restore cursor still works
+        emu.feed(b"\x1b[s\x1b[H\x1b[u!");
+        assert_eq!(emu.visible_text().lines().nth(1), Some("two!"));
+    }
+
+    #[test]
+    fn can_aborts_partial_sequence() {
+        let mut emu = TerminalEmulator::new(40, 10);
+        emu.feed(b"a\x1b[38;5\x18b\xe2\x95\x18c\x1b]0;ti\x18d");
+        assert_eq!(emu.visible_text().lines().next(), Some("abcd"));
     }
 }
 

@@ -23,6 +23,12 @@ A ready-to-build minimal Android `.apk` project is already included in `app/mobi
    ```
    Or simply open `app/mobile/android-app/` in Android Studio and click the green **Run** button!
 
+### Keeping SSH alive in the background
+
+While an SSH session is open, Segoro shows an "SSH session open" notification and keeps running with the screen off. This uses extra battery until you disconnect. Swiping the app away from Recents closes every session.
+
+If your phone still stops it (common on Samsung and Xiaomi), set **Settings > Apps > Segoro > Battery** to **Unrestricted**. Changing networks (Wi-Fi to mobile data) always drops SSH; run `tmux` on the server to pick up where you left off.
+
 ---
 
 ## Install on iPhone / iPad (iOS)

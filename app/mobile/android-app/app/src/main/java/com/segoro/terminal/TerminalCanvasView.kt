@@ -4,11 +4,17 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.Typeface
+import android.view.ActionMode
 import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.Menu
+import android.view.MenuItem
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -26,6 +32,9 @@ interface TerminalInputListener {
     fun onGridResize(cols: Int, rows: Int)
     fun onScrollChanged(scrollBack: Int)
     fun onLongPressMenu()
+    fun onCopyText(text: String)
+    fun onPasteRequest()
+    fun onOpenLink(url: String)
 }
 
 private data class RenderRun(
@@ -44,7 +53,10 @@ private class ParsedFrame(
     val scrollbackLen: Int,
     val altScreen: Boolean,
     val lines: List<List<RenderRun>>
-)
+) {
+    val rowTexts: List<String> = lines.map { runs -> runs.joinToString("") { it.text } }
+    val links: List<TerminalLink> = TerminalText.findLinks(rowTexts, cols)
+}
 
 /**
  * Native Android terminal canvas rendering the Rust `segoro_core` VT100 grid directly on #000000.
@@ -61,6 +73,12 @@ class TerminalCanvasView(
         private val CURSOR_ACCENT = Color.parseColor("#58A6FF")
         private val SCROLL_BADGE_BG = Color.parseColor("#1C1C1C")
         private val SCROLL_BADGE_TEXT = Color.parseColor("#B4B4B4")
+        private val SELECTION_BG = Color.parseColor("#6658A6FF")
+        private const val MENU_OPEN = 1
+        private const val MENU_COPY = 2
+        private const val MENU_PASTE = 3
+        private const val MENU_SELECT_ALL = 4
+        private const val MENU_MORE = 5
         private const val MIN_FONT_SP = 10f
         private const val MAX_FONT_SP = 18f
     }
@@ -74,6 +92,7 @@ class TerminalCanvasView(
         style = Paint.Style.FILL
         color = CURSOR_ACCENT
     }
+    private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = CURSOR_ACCENT }
     private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.MONOSPACE
         color = SCROLL_BADGE_TEXT
@@ -95,10 +114,33 @@ class TerminalCanvasView(
 
     @Volatile private var frame: ParsedFrame? = null
 
+    // Selection: `selFixed` stays put while `selMoving` follows the finger (row to col, inclusive).
+    // The view shows a frozen frame while a selection exists so output can't move text under it.
+    private var selFixed: Pair<Int, Int>? = null
+    private var selMoving: Pair<Int, Int>? = null
+    private var selWord: CellRange? = null // initial long-press range while the finger is still down
+    private var draggingHandle = false
+    private var dragOffsetX = 0f
+    private var dragOffsetY = 0f
+    private var downX = 0f
+    private var downY = 0f
+    private var actionMode: ActionMode? = null
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private val handleRadius = 8 * resources.displayMetrics.density
+    private val handleTouchRadius = 24 * resources.displayMetrics.density
+
     private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onSingleTapUp(e: MotionEvent): Boolean {
+            if (selection() != null) {
+                clearSelection()
+                return true
+            }
             if (scrollBack > 0 && e.y < padV + lineHeight * 2 && e.x > width * 0.65f) {
                 resetScroll()
+                return true
+            }
+            linkAt(e.x, e.y)?.let {
+                inputListener.onOpenLink(it.url)
                 return true
             }
             focusAndShowKeyboard()
@@ -106,7 +148,17 @@ class TerminalCanvasView(
         }
 
         override fun onLongPress(e: MotionEvent) {
-            inputListener.onLongPressMenu()
+            val f = frame
+            val (row, col) = cellAt(e.x, e.y)
+            val target = linkAt(e.x, e.y)?.range ?: f?.let { TerminalText.wordAt(it.rowTexts, row, col) }
+            if (target == null) {
+                clearSelection()
+                inputListener.onLongPressMenu()
+                return
+            }
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            select(target)
+            selWord = target
         }
     })
 
@@ -121,6 +173,7 @@ class TerminalCanvasView(
     fun adjustFontSize(deltaSp: Float) {
         val next = (fontSizeSp + deltaSp).coerceIn(MIN_FONT_SP, MAX_FONT_SP)
         if (abs(next - fontSizeSp) >= 0.5f) {
+            clearSelection()
             applyFontSize(next)
             recomputeGridSize(width, height)
             invalidate()
@@ -142,7 +195,9 @@ class TerminalCanvasView(
     fun currentRows(): Int = gridRows
     fun currentScrollBack(): Int = scrollBack
 
+    /** Back to live output: drops any selection and scrolls to the bottom. */
     fun resetScroll() {
+        clearSelection()
         if (scrollBack != 0) {
             scrollBack = 0
             inputListener.onScrollChanged(0)
@@ -156,7 +211,7 @@ class TerminalCanvasView(
     }
 
     fun updateFrame(encoded: String) {
-        if (encoded.isEmpty()) return
+        if (encoded.isEmpty() || selection() != null) return
         frame = parseFrame(encoded)
         val maxSb = frame?.scrollbackLen ?: 0
         if (scrollBack > maxSb) {
@@ -167,6 +222,7 @@ class TerminalCanvasView(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        clearSelection()
         recomputeGridSize(w, h)
     }
 
@@ -183,8 +239,186 @@ class TerminalCanvasView(
         }
     }
 
+    // --- Text selection & links ---
+
+    private fun cellAt(x: Float, y: Float): Pair<Int, Int> {
+        val f = frame ?: return 0 to 0
+        val row = floor((y - padV) / lineHeight).toInt().coerceIn(0, max(0, f.rows - 1))
+        val col = floor((x - padH) / charWidth).toInt().coerceIn(0, max(0, f.cols - 1))
+        return row to col
+    }
+
+    private fun linkAt(x: Float, y: Float): TerminalLink? {
+        val f = frame ?: return null
+        val row = floor((y - padV) / lineHeight).toInt()
+        val col = floor((x - padH) / charWidth).toInt()
+        return f.links.firstOrNull { it.range.contains(row, col) }
+    }
+
+    private fun isAfter(a: Pair<Int, Int>, b: Pair<Int, Int>) =
+        a.first > b.first || (a.first == b.first && a.second > b.second)
+
+    private fun selection(): CellRange? {
+        val a = selFixed ?: return null
+        val b = selMoving ?: return null
+        val (s, e) = if (isAfter(a, b)) b to a else a to b
+        return CellRange(s.first, s.second, e.first, e.second)
+    }
+
+    private fun select(range: CellRange) {
+        selFixed = range.startRow to range.startCol
+        selMoving = range.endRow to range.endCol
+        invalidate()
+    }
+
+    fun clearSelection() {
+        if (selFixed == null) return
+        selFixed = null
+        selMoving = null
+        selWord = null
+        draggingHandle = false
+        actionMode?.finish()
+        actionMode = null
+        invalidate()
+        inputListener.onScrollChanged(scrollBack) // catch up with output that arrived meanwhile
+    }
+
+    private fun handleCenter(range: CellRange, atEnd: Boolean): Pair<Float, Float> {
+        val row = if (atEnd) range.endRow else range.startRow
+        val col = if (atEnd) range.endCol + 1 else range.startCol
+        return (padH + col * charWidth) to (padV + (row + 1) * lineHeight + handleRadius * 0.6f)
+    }
+
+    /** Start dragging the nearest selection handle if the touch landed on one. */
+    private fun grabHandle(x: Float, y: Float): Boolean {
+        val range = selection() ?: return false
+        fun distance(atEnd: Boolean): Float {
+            val (hx, hy) = handleCenter(range, atEnd)
+            return kotlin.math.hypot(x - hx, y - hy)
+        }
+        val atEnd = distance(true) <= distance(false)
+        if (distance(atEnd) > handleTouchRadius) return false
+        val start = range.startRow to range.startCol
+        val end = range.endRow to range.endCol
+        selFixed = if (atEnd) start else end
+        selMoving = if (atEnd) end else start
+        // Track from the middle of the cell, not from the finger that is sitting below it
+        val moving = if (atEnd) end else start
+        dragOffsetX = padH + (moving.second + 0.5f) * charWidth - x
+        dragOffsetY = padV + (moving.first + 0.5f) * lineHeight - y
+        draggingHandle = true
+        return true
+    }
+
+    private fun onSelectionTouch(event: MotionEvent) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+                val word = selWord
+                if (draggingHandle) {
+                    selMoving = cellAt(event.x + dragOffsetX, event.y + dragOffsetY)
+                } else if (word != null) {
+                    if (kotlin.math.hypot(event.x - downX, event.y - downY) < touchSlop) return
+                    val cell = cellAt(event.x, event.y)
+                    val wordStart = word.startRow to word.startCol
+                    selFixed = if (isAfter(wordStart, cell)) word.endRow to word.endCol else wordStart
+                    selMoving = cell
+                } else {
+                    return
+                }
+                actionMode?.hide(ActionMode.DEFAULT_HIDE_DURATION.toLong())
+                invalidate()
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (!draggingHandle && selWord == null) return
+                draggingHandle = false
+                selWord = null
+                showSelectionMenu()
+            }
+        }
+    }
+
+    private fun selectedLink(): TerminalLink? {
+        val range = selection() ?: return null
+        return frame?.links?.firstOrNull { it.range == range }
+    }
+
+    private fun showSelectionMenu() {
+        actionMode?.let {
+            it.invalidate()
+            it.invalidateContentRect()
+            it.hide(0)
+            return
+        }
+        actionMode = startActionMode(object : ActionMode.Callback2() {
+            override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
+                menu.add(Menu.NONE, MENU_OPEN, 0, "Open link")
+                menu.add(Menu.NONE, MENU_COPY, 1, "Copy")
+                menu.add(Menu.NONE, MENU_PASTE, 2, "Paste")
+                menu.add(Menu.NONE, MENU_SELECT_ALL, 3, "Select all")
+                menu.add(Menu.NONE, MENU_MORE, 4, "More")
+                return true
+            }
+
+            override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean {
+                menu.findItem(MENU_OPEN).isVisible = selectedLink() != null
+                return true
+            }
+
+            override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean = onSelectionAction(item.itemId)
+
+            override fun onDestroyActionMode(mode: ActionMode) {
+                actionMode = null
+                clearSelection()
+            }
+
+            override fun onGetContentRect(mode: ActionMode, view: View, outRect: Rect) {
+                val r = selection() ?: return super.onGetContentRect(mode, view, outRect)
+                val oneRow = r.startRow == r.endRow
+                outRect.set(
+                    if (oneRow) (padH + r.startCol * charWidth).toInt() else padH,
+                    (padV + r.startRow * lineHeight).toInt(),
+                    if (oneRow) (padH + (r.endCol + 1) * charWidth).toInt() else width - padH,
+                    (padV + (r.endRow + 1) * lineHeight + handleRadius * 2).toInt()
+                )
+            }
+        }, ActionMode.TYPE_FLOATING)
+    }
+
+    private fun onSelectionAction(itemId: Int): Boolean {
+        val f = frame ?: return false
+        val range = selection() ?: return false
+        when (itemId) {
+            MENU_SELECT_ALL -> {
+                select(CellRange(0, 0, f.rows - 1, f.cols - 1))
+                showSelectionMenu()
+                return true
+            }
+            MENU_OPEN -> selectedLink()?.let { inputListener.onOpenLink(it.url) }
+            MENU_COPY -> inputListener.onCopyText(TerminalText.extract(f.rowTexts, f.cols, range))
+            MENU_PASTE -> inputListener.onPasteRequest()
+            MENU_MORE -> inputListener.onLongPressMenu()
+            else -> return false
+        }
+        clearSelection()
+        return true
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            downX = event.x
+            downY = event.y
+            if (grabHandle(event.x, event.y)) return true
+        }
+        if (draggingHandle) {
+            onSelectionTouch(event)
+            return true
+        }
+        val hadSelection = selection() != null
         gestureDetector.onTouchEvent(event)
+        if (hadSelection || selection() != null) {
+            onSelectionTouch(event)
+            return true
+        }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 lastTouchY = event.y
@@ -338,6 +572,16 @@ class TerminalCanvasView(
                 }
             }
 
+            for (link in f.links) {
+                val cols = link.range.colsInRow(r, f.cols) ?: continue
+                val underlineY = y + lineHeight - resources.displayMetrics.density
+                bgPaint.color = CURSOR_ACCENT
+                canvas.drawRect(
+                    padH + cols.first * charWidth, underlineY,
+                    padH + (cols.last + 1) * charWidth, y + lineHeight, bgPaint
+                )
+            }
+
             // Draw solid accent block cursor at live prompt cell
             if (f.cursorVisible && r == f.cursorRow && f.cursorCol in 0 until f.cols) {
                 val cx = padH + f.cursorCol * charWidth
@@ -351,6 +595,22 @@ class TerminalCanvasView(
                 }
             }
             y += lineHeight
+        }
+
+        selection()?.let { sel ->
+            bgPaint.color = SELECTION_BG
+            for (r in sel.startRow..sel.endRow) {
+                val cols = sel.colsInRow(r, f.cols) ?: continue
+                val top = padV + r * lineHeight
+                canvas.drawRect(
+                    padH + cols.first * charWidth, top,
+                    padH + (cols.last + 1) * charWidth, top + lineHeight, bgPaint
+                )
+            }
+            for (atEnd in listOf(false, true)) {
+                val (hx, hy) = handleCenter(sel, atEnd)
+                canvas.drawCircle(hx, hy, handleRadius, handlePaint)
+            }
         }
 
         // Quiet scrollback indicator only when scrolled up
