@@ -18,7 +18,7 @@ Download the latest release assets from [GitHub Releases](https://github.com/dim
 
 ```bash
 # Download latest APK via GitHub CLI
-gh release download v0.0.1 -R dimassantoso/segoro -p segoro-terminal.apk -D ~/Downloads --clobber
+gh release download v0.0.2 -R dimassantoso/segoro -p segoro-terminal.apk -D ~/Downloads --clobber
 
 # Install over USB (with USB Debugging enabled)
 adb install -r ~/Downloads/segoro-terminal.apk
@@ -100,8 +100,8 @@ To publish a new version:
 ```bash
 # Update versionName in app/mobile/android-app/app/build.gradle
 # and MARKETING_VERSION in app/mobile/ios-app/project.yml, commit, then tag:
-git tag -a v0.0.2 -m "Release v0.0.2"
-git push origin v0.0.2
+git tag -a v0.0.3 -m "Release v0.0.3"
+git push origin v0.0.3
 ```
 
 ## Security Notes
