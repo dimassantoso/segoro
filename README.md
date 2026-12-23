@@ -6,8 +6,8 @@ A minimal terminal built on a zero-dependency Rust VT100/xterm-256color core (`s
 
 | Platform | Artifact | Capabilities |
 | --- | --- | --- |
-| **Android** (API 26+, `arm64-v8a`) | `segoro-terminal.apk` | Full-screen `#000000` VT100 canvas, direct keyboard input, local `/system/bin/sh`, interactive SSH (Ed25519 / RSA-SHA2, password & PEM/OpenSSH key auth, TOFU `known_hosts`), touch keybar (`ESC`, `TAB`, sticky `CTRL`, `^C`, arrows), swipe scrollback, text selection, tappable links, multiple tabs (each with its own shell or SSH session), background SSH keep-alive, Rust autocomplete & safety guard. |
-| **iOS** (iOS 16+) | `Segoro-ios-unsigned.ipa`, `SegoroCore.xcframework.zip` | SwiftUI terminal shell linked against `SegoroCore.xcframework` with Rust VT100 buffer, multiple tabs, text selection, tappable links, autocomplete, and safety guard. Unsigned `.ipa` for sideloading via AltStore, SideStore, or Sideloadly (or build and sign with Xcode). |
+| **Android** (API 26+, `arm64-v8a`) | `segoro-terminal-<version>.apk` | Full-screen `#000000` VT100 canvas, direct keyboard input, local `/system/bin/sh`, interactive SSH (Ed25519 / RSA-SHA2, password & PEM/OpenSSH key auth, TOFU `known_hosts`), touch keybar (`ESC`, `TAB`, sticky `CTRL`, `^C`, arrows), swipe scrollback, text selection, tappable links, multiple tabs (each with its own shell or SSH session), background SSH keep-alive, Rust autocomplete & safety guard. |
+| **iOS** (iOS 16+) | `Segoro-ios-unsigned-<version>.ipa`, `SegoroCore-<version>.xcframework.zip` | SwiftUI terminal shell linked against `SegoroCore.xcframework` with Rust VT100 buffer, multiple tabs, text selection, tappable links, autocomplete, and safety guard. Unsigned `.ipa` for sideloading via AltStore, SideStore, or Sideloadly (or build and sign with Xcode). |
 | **Desktop** (macOS / Linux) | `segoro-terminal` | Lightweight `eframe`/`winit` terminal with native Unix PTY (`openpty`), profiles, and SSH launcher. |
 
 ## Installing a Release
@@ -18,19 +18,19 @@ Download the latest release assets from [GitHub Releases](https://github.com/dim
 
 ```bash
 # Download latest APK via GitHub CLI
-gh release download v0.0.2 -R dimassantoso/segoro -p segoro-terminal.apk -D ~/Downloads --clobber
+gh release download -R dimassantoso/segoro -p 'segoro-terminal-*.apk' -D ~/Downloads --clobber
 
 # Install over USB (with USB Debugging enabled)
-adb install -r ~/Downloads/segoro-terminal.apk
+adb install -r ~/Downloads/segoro-terminal-v0.0.2.apk
 ```
 
-You can also download `segoro-terminal.apk` directly on your phone and tap it to install.
+You can also download the `.apk` directly on your phone and tap it to install.
 
 **Updating from v0.0.1:** uninstall it first, which deletes the app's saved data. Newer releases are signed with a different key, so Android refuses to install them over v0.0.1. Later updates install normally.
 
 ### iOS
 
-- Sideload `Segoro-ios-unsigned.ipa` with AltStore, SideStore, or Sideloadly using your Apple ID, or
+- Sideload `Segoro-ios-unsigned-<version>.ipa` with AltStore, SideStore, or Sideloadly using your Apple ID, or
 - Build locally on macOS with Xcode (`bash scripts/build-ios.sh`, then `cd clients/ios && xcodegen generate`).
 
 ## Repository Layout
@@ -98,7 +98,7 @@ bash scripts/build-ios.sh
 `.github/workflows/release.yml` publishes a release for any pushed `v*` tag. It also builds both apps, without publishing, when a pull request is opened or pushed to, or by hand with **Run workflow**. Pushing to a branch runs nothing.
 
 1. **`build-android`** runs on `ubuntu-24.04-arm` using [rakit](https://github.com/dimassantoso/rakit), and signs with the release key from the repository's secrets. See `docs/RELEASING.md`.
-2. **`build-ios`** runs on `macos-15` to compile `SegoroCore.xcframework`, and uses rakit to run Xcode and package `Segoro-ios-unsigned.ipa`.
+2. **`build-ios`** runs on `macos-15` to compile `SegoroCore.xcframework`, and uses rakit to run Xcode and package the unsigned `.ipa`.
 3. **`publish-release`** generates `SHA256SUMS.txt` and attaches all artifacts to the GitHub Release.
 
 To publish a new version:

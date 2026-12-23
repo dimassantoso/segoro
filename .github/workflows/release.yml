@@ -108,13 +108,13 @@ jobs:
           fi
           rakit build android --release --app-version "${VERSION}" --version-code "${CODE}" --out build/rakit
           mkdir -p release-artifacts
-          cp "build/rakit/segoro-${VERSION}-release.apk" release-artifacts/segoro-terminal.apk
+          cp "build/rakit/segoro-${VERSION}-release.apk" "release-artifacts/segoro-terminal-v${VERSION}.apk"
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-apk
-          path: release-artifacts/segoro-terminal.apk
+          path: release-artifacts/segoro-terminal-${{ needs.version.outputs.tag }}.apk
           if-no-files-found: error
 
   build-ios:
@@ -152,8 +152,8 @@ jobs:
         run: |
           rakit build ios --release --unsigned --app-version "${VERSION}" --version-code "${CODE}" --out build/rakit
           mkdir -p release-artifacts
-          cp "build/rakit/segoro-${VERSION}-unsigned.ipa" release-artifacts/Segoro-ios-unsigned.ipa
-          (cd build/ios && zip -qr ../../release-artifacts/SegoroCore.xcframework.zip SegoroCore.xcframework)
+          cp "build/rakit/segoro-${VERSION}-unsigned.ipa" "release-artifacts/Segoro-ios-unsigned-v${VERSION}.ipa"
+          (cd build/ios && zip -qr "../../release-artifacts/SegoroCore-v${VERSION}.xcframework.zip" SegoroCore.xcframework)
           ls -lh release-artifacts/
 
       - name: Upload iOS artifacts
@@ -161,8 +161,8 @@ jobs:
         with:
           name: ios-app
           path: |
-            release-artifacts/Segoro-ios-unsigned.ipa
-            release-artifacts/SegoroCore.xcframework.zip
+            release-artifacts/Segoro-ios-unsigned-${{ needs.version.outputs.tag }}.ipa
+            release-artifacts/SegoroCore-${{ needs.version.outputs.tag }}.xcframework.zip
           if-no-files-found: error
 
   publish-release:
@@ -188,7 +188,7 @@ jobs:
       - name: Generate SHA256SUMS.txt
         run: |
           cd release-files
-          sha256sum segoro-terminal.apk Segoro-ios-unsigned.ipa SegoroCore.xcframework.zip > SHA256SUMS.txt
+          sha256sum -- *.apk *.ipa *.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release
@@ -202,11 +202,13 @@ jobs:
             > **Updating from v0.0.1 on Android? Uninstall it first.** Newer releases are signed with a different key, so Android refuses to install them over v0.0.1. Uninstalling deletes the app's saved data. Later updates install normally.
 
             ## Downloads
-            - **Android (`segoro-terminal.apk`)** - Sideload directly on Android 8.0+ (arm64-v8a). Includes full Rust VT100 emulator, local `/system/bin/sh`, interactive SSH (Ed25519 / RSA-SHA2), tabs, text selection, tappable links, and background SSH keep-alive.
-            - **iOS (`Segoro-ios-unsigned.ipa`)** - Unsigned iOS 16+ app for sideloading via AltStore, SideStore, or Sideloadly (or build & sign in Xcode using `SegoroCore.xcframework.zip`).
+            - **Android (`segoro-terminal-${{ needs.version.outputs.tag }}.apk`)** - Sideload directly on Android 8.0+ (arm64-v8a). Includes full Rust VT100 emulator, local `/system/bin/sh`, interactive SSH (Ed25519 / RSA-SHA2), tabs, text selection, tappable links, and background SSH keep-alive.
+            - **iOS (`Segoro-ios-unsigned-${{ needs.version.outputs.tag }}.ipa`)** - Unsigned iOS 16+ app for sideloading via AltStore, SideStore, or Sideloadly (or build & sign in Xcode using `SegoroCore-${{ needs.version.outputs.tag }}.xcframework.zip`).
             - **Checksums (`SHA256SUMS.txt`)** - SHA-256 verification hashes for all release files.
+          # Otherwise a misspelled name would only be missing from the release.
+          fail_on_unmatched_files: true
           files: |
-            release-files/segoro-terminal.apk
-            release-files/Segoro-ios-unsigned.ipa
-            release-files/SegoroCore.xcframework.zip
+            release-files/segoro-terminal-${{ needs.version.outputs.tag }}.apk
+            release-files/Segoro-ios-unsigned-${{ needs.version.outputs.tag }}.ipa
+            release-files/SegoroCore-${{ needs.version.outputs.tag }}.xcframework.zip
             release-files/SHA256SUMS.txt
