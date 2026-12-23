@@ -37,7 +37,8 @@ You can also download `segoro-terminal.apk` directly on your phone and tap it to
 .
 ├── Cargo.toml                        # Cargo workspace (segoro-core + segoro-desktop)
 ├── AGENTS.md                         # Project engineering & release guardrails
-├── .github/workflows/release.yml     # CI/CD: Android (self-hosted Linux x64) + iOS (macos-15) -> GitHub Release
+├── rakit.toml                        # Release build of both apps (rakit)
+├── .github/workflows/release.yml     # CI/CD: Android (Linux ARM64) + iOS (macos-15) -> GitHub Release
 ├── crates/
 │   ├── segoro-core/                  # Zero-dependency Rust core (VT100, autocomplete/, profiles, ssh, ffi/, include/)
 │   └── segoro-desktop/               # Lightweight eframe/winit desktop terminal
@@ -49,10 +50,12 @@ You can also download `segoro-terminal.apk` directly on your phone and tap it to
 ├── scripts/
 │   ├── build-android-docker.sh       # Self-hosted Docker APK build wrapper
 │   ├── build-android-local.sh        # Local host Android build script
-│   └── build-ios.sh                  # Builds build/ios/SegoroCore.xcframework
+│   ├── build-ios.sh                  # Builds build/ios/SegoroCore.xcframework
+│   └── fetch-android-libs.sh         # Downloads the Java libraries for rakit
 └── docs/
     ├── MECHANICS.md                  # Reverse-engineered macOS Terminal.app constants
     ├── MOBILE_INSTALL.md             # Local Android & iOS install guide
+    ├── RELEASING.md                  # Signing key, test builds and runners
     ├── SELF_HOSTED_VPS.md            # Self-hosted VPS Docker build guide & specs
     └── screenshots/                  # Desktop and mobile preview screenshots
 ```
@@ -92,15 +95,14 @@ bash scripts/build-ios.sh
 
 `.github/workflows/release.yml` runs on any pushed `v*` tag or manual **Run workflow** dispatch:
 
-1. **`build-android`** runs on `[self-hosted, linux, x64]` (`instabox-gurame`) using Docker with persistent Gradle and debug-keystore cache at `~/.cache/segoro-apk`.
-2. **`build-ios`** runs on `macos-15` to compile `SegoroCore.xcframework` and package `Segoro-ios-unsigned.ipa`.
+1. **`build-android`** runs on `ubuntu-24.04-arm` using [rakit](https://github.com/dimassantoso/rakit), and signs with the release key from the repository's secrets. See `docs/RELEASING.md`.
+2. **`build-ios`** runs on `macos-15` to compile `SegoroCore.xcframework`, and uses rakit to run Xcode and package `Segoro-ios-unsigned.ipa`.
 3. **`publish-release`** generates `SHA256SUMS.txt` and attaches all artifacts to the GitHub Release.
 
 To publish a new version:
 
 ```bash
-# Update versionName/versionCode in clients/android/app/build.gradle
-# and MARKETING_VERSION/CURRENT_PROJECT_VERSION in clients/ios/project.yml, commit, then tag:
+# Both apps take their version from the tag:
 git tag -a v0.0.3 -m "Release v0.0.3"
 git push origin v0.0.3
 ```

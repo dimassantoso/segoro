@@ -1,0 +1,33 @@
+# Builds both apps for releases with https://github.com/dimassantoso/rakit
+# Before Android: bash scripts/fetch-android-libs.sh
+# Before iOS: bash scripts/build-ios.sh && (cd clients/ios && xcodegen generate)
+
+[app]
+name = "Segoro"
+bundle_id = "com.segoro.terminal"
+# Releases replace both with the version of the Git tag.
+version = "0.0.2"
+version_code = 2
+
+[rust]
+path = "crates/segoro-core"
+
+# Keep these the same as in clients/android/app/build.gradle.
+[android]
+min_sdk = 26
+target_sdk = 34
+sources = ["clients/android/app/src/main/java"]
+resources = "clients/android/app/src/main/res"
+manifest = "clients/android/app/src/main/AndroidManifest.xml"
+jars = ["build/android-libs/jsch.jar", "build/android-libs/bcprov.jar"]
+
+# Only for release builds. The keystore is never committed.
+[android.signing]
+keystore = "build/release.keystore"
+key_alias = "segoro"
+password_env = "ANDROID_KEYSTORE_PASSWORD"
+
+[ios]
+mode = "xcode"
+project = "clients/ios/SegoroTerminal.xcodeproj"
+scheme = "SegoroTerminal"
