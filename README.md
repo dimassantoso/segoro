@@ -103,8 +103,8 @@ To publish a new version:
 
 ```bash
 # Both apps take their version from the tag:
-git tag -a v0.0.3 -m "Release v0.0.3"
-git push origin v0.0.3
+git tag -a v0.0.2 -m "Release v0.0.2"
+git push origin v0.0.2
 ```
 
 ## Security Notes

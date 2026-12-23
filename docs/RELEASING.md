@@ -1,7 +1,7 @@
 # Releasing
 
 `.github/workflows/release.yml` builds both apps with [rakit](https://github.com/dimassantoso/rakit): Android on
-GitHub's Linux ARM64 runner and iOS on its macOS runner. Pushing a tag such as `v0.0.3` starts it and publishes a
+GitHub's Linux ARM64 runner and iOS on its macOS runner. Pushing a tag such as `v0.0.2` starts it and publishes a
 GitHub Release.
 
 ## The signing key, once
@@ -20,7 +20,7 @@ Releases up to v0.0.1 were signed with a debug key. Users of those have to unins
 ## Try it without publishing
 
 ```bash
-gh workflow run release.yml --ref main -f release_tag=v0.0.3 -f publish_release=false
+gh workflow run release.yml --ref main -f release_tag=v0.0.2 -f publish_release=false
 ```
 
 Download the APK and IPA from the run's page. Without the signing secrets, a test build uses a throwaway key, so
