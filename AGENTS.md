@@ -22,6 +22,6 @@ description: Segoro project architecture, mobile terminal UX, Rust core invarian
 ## 4. Self-Hosted Build & Release Rules
 - **Docker APK builder**: Targets `linux/amd64` (required by Google's Linux Android NDK/build-tools). Keep `gradle.properties` capped for low-RAM VPS builds (`-Xmx1024m`, `org.gradle.daemon=false`, `org.gradle.parallel=false`).
 - **CI/CD runners**: `build-android` runs on `ubuntu-24.04-arm` and `build-ios` on `macos-15`, because SwiftUI and asset catalogs need Xcode. Both use [rakit](https://github.com/dimassantoso/rakit), configured in `rakit.toml`. See `docs/RELEASING.md`.
-- **Self-hosted safety**: This repository is public. Never add a `pull_request` trigger to a workflow that uses a self-hosted runner.
+- **Self-hosted safety**: This repository is public. `release.yml` also runs for pull requests, so never give one of its jobs a self-hosted runner without excluding `pull_request` events, as `docs/RELEASING.md` shows.
 - **Two Android builds**: Keep SDK levels and library versions the same in `clients/android/app/build.gradle`, `rakit.toml` and `scripts/fetch-android-libs.sh`.
 - **Versioning**: Releases take the version of both apps from the tag, which must be `vMAJOR.MINOR.PATCH`. The versions in `build.gradle`, `project.yml` and `rakit.toml` only matter for local builds.

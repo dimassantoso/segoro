@@ -1,9 +1,12 @@
 name: Release Mobile Apps (Android + iOS)
 
+# A tag builds and publishes a release. A pull request only builds, with a throwaway key.
+# Pushing to a branch runs nothing.
 on:
   push:
     tags:
       - 'v*'
+  pull_request:
   workflow_dispatch:
     inputs:
       publish_release:
@@ -25,10 +28,11 @@ defaults:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  # A new push to a pull request replaces the build of the previous one.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The tag is the only source of the version, for both apps.
+  # The tag is the only source of the version, for both apps. Pull requests use the one in rakit.toml.
   version:
     name: Read the version
     runs-on: ubuntu-latest
@@ -38,11 +42,19 @@ jobs:
       name: ${{ steps.meta.outputs.name }}
       code: ${{ steps.meta.outputs.code }}
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Resolve and validate release tag
         id: meta
         env:
           TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
         run: |
+          if [ "${GITHUB_EVENT_NAME}" = pull_request ]; then
+            TAG="v$(sed -n 's/^version = "\(.*\)"/\1/p' rakit.toml)"
+          fi
           # iOS accepts only numbers, so there are no suffixes such as -beta.
           if ! [[ "${TAG}" =~ ^v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$ ]]; then
             echo "::error::Invalid release tag '${TAG}'. Expected vMAJOR.MINOR.PATCH, such as v0.0.2"
@@ -72,11 +84,12 @@ jobs:
 
       - name: Build and sign the APK
         env:
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          # Code in a pull request is not reviewed yet, so it never gets the release key.
+          KEYSTORE_BASE64: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEYSTORE_BASE64 || '' }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ github.event_name != 'pull_request' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
           VERSION: ${{ needs.version.outputs.name }}
           CODE: ${{ needs.version.outputs.code }}
-          PUBLISH: ${{ github.event_name == 'push' || inputs.publish_release }}
+          PUBLISH: ${{ github.event_name == 'push' || inputs.publish_release == true }}
         run: |
           trap 'rm -f build/release.keystore' EXIT
           if [ -n "${KEYSTORE_BASE64}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD}" ]; then
@@ -86,7 +99,7 @@ jobs:
             exit 1
           else
             # Good enough to try the app, but it can never be updated: the key is gone after this job.
-            echo "::warning::The signing secrets are not set, so this test build uses a throwaway key"
+            echo "::warning::This test build is signed with a throwaway key"
             ANDROID_KEYSTORE_PASSWORD="$(openssl rand -hex 16)"
             export ANDROID_KEYSTORE_PASSWORD
             keytool -genkeypair -noprompt -keystore build/release.keystore -storetype PKCS12 -alias segoro \
