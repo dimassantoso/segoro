@@ -9,38 +9,96 @@ on:
       publish_release:
         description: 'Publish a GitHub Release with APK + iOS app attached'
         type: boolean
-        default: true
+        default: false
       release_tag:
-        description: 'Release tag when publishing manually (e.g. v0.0.2)'
+        description: 'Release tag when publishing manually (e.g. v0.0.3)'
         type: string
-        default: 'v0.0.2'
+        default: 'v0.0.3'
 
 permissions:
   contents: read
+
+# Naming bash turns on pipefail, so a pipe cannot hide a failed check.
+defaults:
+  run:
+    shell: bash
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  # The tag is the only source of the version, for both apps.
+  version:
+    name: Read the version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      name: ${{ steps.meta.outputs.name }}
+      code: ${{ steps.meta.outputs.code }}
+    steps:
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
+        run: |
+          # iOS accepts only numbers, so there are no suffixes such as -beta.
+          if ! [[ "${TAG}" =~ ^v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$ ]]; then
+            echo "::error::Invalid release tag '${TAG}'. Expected vMAJOR.MINOR.PATCH, such as v0.0.3"
+            exit 1
+          fi
+          # v0.0.2 gives 2 and v1.2.3 gives 10203, so the code always grows with the version.
+          code=$((BASH_REMATCH[1] * 10000 + BASH_REMATCH[2] * 100 + BASH_REMATCH[3]))
+          { echo "tag=${TAG}"; echo "name=${TAG#v}"; echo "code=${code}"; } | tee -a "${GITHUB_OUTPUT}"
+
   build-android:
-    name: Build Android APK (self-hosted gurame)
-    runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 25
+    name: Build Android APK
+    needs: version
+    # Any Linux runner works. For your own, see docs/RELEASING.md.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Build Android APK via Docker
+      - name: Install rakit
+        uses: dimassantoso/rakit@v0.1.0
+
+      - name: Download the Java libraries
+        run: bash scripts/fetch-android-libs.sh
+
+      - name: Build and sign the APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          VERSION: ${{ needs.version.outputs.name }}
+          CODE: ${{ needs.version.outputs.code }}
+          PUBLISH: ${{ github.event_name == 'push' || inputs.publish_release }}
         run: |
-          mkdir -p "${HOME}/.cache/segoro-apk"
-          SEGORO_DOCKER_CACHE_DIR="${HOME}/.cache/segoro-apk" bash scripts/build-android-docker.sh
+          trap 'rm -f build/release.keystore' EXIT
+          if [ -n "${KEYSTORE_BASE64}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD}" ]; then
+            (umask 077; printf '%s' "${KEYSTORE_BASE64}" | base64 -d > build/release.keystore)
+          elif [ "${PUBLISH}" = true ]; then
+            echo "::error::Set the secrets ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD, see docs/RELEASING.md"
+            exit 1
+          else
+            # Good enough to try the app, but it can never be updated: the key is gone after this job.
+            echo "::warning::The signing secrets are not set, so this test build uses a throwaway key"
+            ANDROID_KEYSTORE_PASSWORD="$(openssl rand -hex 16)"
+            export ANDROID_KEYSTORE_PASSWORD
+            keytool -genkeypair -noprompt -keystore build/release.keystore -storetype PKCS12 -alias segoro \
+              -keyalg RSA -keysize 2048 -validity 30 -dname "CN=Segoro test build" \
+              -storepass:env ANDROID_KEYSTORE_PASSWORD
+          fi
+          rakit build android --release --app-version "${VERSION}" --version-code "${CODE}" --out build/rakit
           mkdir -p release-artifacts
-          cp dist/segoro-terminal.apk release-artifacts/segoro-terminal.apk
-          ls -lh release-artifacts/segoro-terminal.apk
+          cp "build/rakit/segoro-${VERSION}-release.apk" release-artifacts/segoro-terminal.apk
 
       - name: Upload Android APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: android-apk
           path: release-artifacts/segoro-terminal.apk
@@ -48,11 +106,14 @@ jobs:
 
   build-ios:
     name: Build iOS App (.ipa + XCFramework)
+    needs: version
     runs-on: macos-15
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Verify Rust toolchain and iOS targets
         run: |
@@ -68,69 +129,45 @@ jobs:
           cd clients/ios
           xcodegen generate
 
-      - name: Build unsigned iOS app (.ipa)
-        run: |
-          cd clients/ios
-          xcodebuild \
-            -project SegoroTerminal.xcodeproj \
-            -scheme SegoroTerminal \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            build
+      - name: Install rakit
+        uses: dimassantoso/rakit@v0.1.0
 
-          mkdir -p build/ipa/Payload release-artifacts
-          cp -R build/Build/Products/Release-iphoneos/Segoro.app build/ipa/Payload/Segoro.app
-          (cd build/ipa && zip -qr ../../release-artifacts/Segoro-ios-unsigned.ipa Payload)
-          (cd ../../build/ios && zip -qr ../../clients/ios/release-artifacts/SegoroCore.xcframework.zip SegoroCore.xcframework)
+      - name: Build unsigned iOS app (.ipa)
+        env:
+          VERSION: ${{ needs.version.outputs.name }}
+          CODE: ${{ needs.version.outputs.code }}
+        run: |
+          rakit build ios --release --unsigned --app-version "${VERSION}" --version-code "${CODE}" --out build/rakit
+          mkdir -p release-artifacts
+          cp "build/rakit/segoro-${VERSION}-unsigned.ipa" release-artifacts/Segoro-ios-unsigned.ipa
+          (cd build/ios && zip -qr ../../release-artifacts/SegoroCore.xcframework.zip SegoroCore.xcframework)
           ls -lh release-artifacts/
 
       - name: Upload iOS artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ios-app
           path: |
-            clients/ios/release-artifacts/Segoro-ios-unsigned.ipa
-            clients/ios/release-artifacts/SegoroCore.xcframework.zip
+            release-artifacts/Segoro-ios-unsigned.ipa
+            release-artifacts/SegoroCore.xcframework.zip
           if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-android, build-ios]
+    needs: [version, build-android, build-ios]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Resolve and validate release tag
-        id: meta
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG: ${{ inputs.release_tag }}
-        run: |
-          if [ "${EVENT_NAME}" = "push" ]; then
-            TAG="${REF_NAME}"
-          else
-            TAG="${INPUT_TAG}"
-          fi
-          if ! printf '%s' "${TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
-            echo "Invalid release tag '${TAG}'. Expected semantic tag like v0.0.2." >&2
-            exit 1
-          fi
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-
       - name: Download Android artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: android-apk
           path: release-files
 
       - name: Download iOS artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ios-app
           path: release-files
@@ -142,10 +179,10 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: Segoro ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.version.outputs.tag }}
+          name: Segoro ${{ needs.version.outputs.tag }}
           generate_release_notes: true
           body: |
             ## Downloads
