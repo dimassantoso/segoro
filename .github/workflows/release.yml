@@ -11,9 +11,9 @@ on:
         type: boolean
         default: false
       release_tag:
-        description: 'Release tag when publishing manually (e.g. v0.0.3)'
+        description: 'Release tag when publishing manually (e.g. v0.0.2)'
         type: string
-        default: 'v0.0.3'
+        default: 'v0.0.2'
 
 permissions:
   contents: read
@@ -45,7 +45,7 @@ jobs:
         run: |
           # iOS accepts only numbers, so there are no suffixes such as -beta.
           if ! [[ "${TAG}" =~ ^v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$ ]]; then
-            echo "::error::Invalid release tag '${TAG}'. Expected vMAJOR.MINOR.PATCH, such as v0.0.3"
+            echo "::error::Invalid release tag '${TAG}'. Expected vMAJOR.MINOR.PATCH, such as v0.0.2"
             exit 1
           fi
           # v0.0.2 gives 2 and v1.2.3 gives 10203, so the code always grows with the version.
