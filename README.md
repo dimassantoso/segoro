@@ -26,6 +26,8 @@ adb install -r ~/Downloads/segoro-terminal.apk
 
 You can also download `segoro-terminal.apk` directly on your phone and tap it to install.
 
+**Updating from v0.0.1:** uninstall it first, which deletes the app's saved data. Newer releases are signed with a different key, so Android refuses to install them over v0.0.1. Later updates install normally.
+
 ### iOS
 
 - Sideload `Segoro-ios-unsigned.ipa` with AltStore, SideStore, or Sideloadly using your Apple ID, or

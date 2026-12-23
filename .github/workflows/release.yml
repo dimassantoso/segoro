@@ -198,6 +198,9 @@ jobs:
           name: Segoro ${{ needs.version.outputs.tag }}
           generate_release_notes: true
           body: |
+            > [!IMPORTANT]
+            > **Updating from v0.0.1 on Android? Uninstall it first.** Newer releases are signed with a different key, so Android refuses to install them over v0.0.1. Uninstalling deletes the app's saved data. Later updates install normally.
+
             ## Downloads
             - **Android (`segoro-terminal.apk`)** - Sideload directly on Android 8.0+ (arm64-v8a). Includes full Rust VT100 emulator, local `/system/bin/sh`, interactive SSH (Ed25519 / RSA-SHA2), tabs, text selection, tappable links, and background SSH keep-alive.
             - **iOS (`Segoro-ios-unsigned.ipa`)** - Unsigned iOS 16+ app for sideloading via AltStore, SideStore, or Sideloadly (or build & sign in Xcode using `SegoroCore.xcframework.zip`).
