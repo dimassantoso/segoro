@@ -2,7 +2,7 @@
 
 ## Quick Answer: Do you need an `.apk`?
 - **For Android phones: YES** - Android installs apps from an `.apk` file.
-- **For iPhone / iPad: NO `.apk`** - iOS requires building and signing with **Xcode** on macOS, or sideloading `Segoro-ios-unsigned.ipa` from GitHub Releases with AltStore / SideStore / Sideloadly.
+- **For iPhone / iPad: NO `.apk`** - iOS requires building and signing with **Xcode** on macOS, or sideloading `Segoro-ios-unsigned-<version>.ipa` from GitHub Releases with AltStore / SideStore / Sideloadly.
 - **Zero-dependency core**: The Rust terminal and autocomplete engine (`segoro_core`) builds with **0 external crates** (~360 KB).
 
 ---
