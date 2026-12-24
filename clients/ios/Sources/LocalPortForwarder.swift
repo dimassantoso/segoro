@@ -1,4 +1,4 @@
-import Citadel
+@preconcurrency import Citadel
 import Foundation
 import NIO
 import NIOSSH
@@ -55,7 +55,12 @@ final class LocalPortForwarder: @unchecked Sendable {
                     let promise = localChannel.eventLoop.makePromise(of: Void.self)
                     promise.completeWithTask {
                         do {
-                            let origin = localChannel.remoteAddress ?? (try SocketAddress(ipAddress: "127.0.0.1", port: 0))
+                            let origin: SocketAddress
+                            if let remote = localChannel.remoteAddress {
+                                origin = remote
+                            } else {
+                                origin = try SocketAddress(ipAddress: "127.0.0.1", port: 0)
+                            }
                             let settings = SSHChannelType.DirectTCPIP(
                                 targetHost: rule.remoteHost,
                                 targetPort: rule.remotePort,
