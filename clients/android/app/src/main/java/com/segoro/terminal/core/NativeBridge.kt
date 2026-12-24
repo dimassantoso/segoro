@@ -23,6 +23,8 @@ object NativeBridge {
     private external fun nativeSearchScrollbackJson(handle: Long, query: String): String?
     private external fun nativeSetProfile(handle: Long, index: Int): Int
     private external fun nativeProfileNamesJson(): String?
+    private external fun nativeParseSshConfigJson(config: String): String?
+    private external fun nativeFormatPaste(handle: Long, text: String): String?
 
     fun create(cols: Int, rows: Int): Long = synchronized(lock) { nativeCreate(cols, rows) }
 
@@ -77,4 +79,14 @@ object NativeBridge {
     }
 
     fun profileNamesJson(): String? = synchronized(lock) { nativeProfileNamesJson() }
+
+    fun parseSshConfigJson(config: String): String? {
+        if (config.isBlank()) return "[]"
+        return synchronized(lock) { nativeParseSshConfigJson(config) }
+    }
+
+    fun formatPaste(handle: Long, text: String): String {
+        if (handle == 0L || text.isEmpty()) return text
+        return synchronized(lock) { nativeFormatPaste(handle, text) ?: text }
+    }
 }

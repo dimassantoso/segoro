@@ -9,6 +9,12 @@ enum HostKeyRejectedError: LocalizedError {
     var errorDescription: String? { "SSH host key was not trusted." }
 }
 
+struct JumpHopConfig: Sendable {
+    let target: SshTarget
+    let password: String?
+    let privateKey: Curve25519.Signing.PrivateKey?
+}
+
 struct HostKeyPrompt: Identifiable {
     let id = UUID()
     let title: String
@@ -116,10 +122,13 @@ final class TofuHostKeyDelegate: NIOSSHClientServerAuthenticationDelegate, @unch
     }
 }
 
-/// Manages one live interactive SSH PTY session via Citadel.
+/// Manages one live interactive SSH PTY session via Citadel, with optional ProxyJump,
+/// loopback `-L` local port forwarding, and SFTP channel access.
 actor SshSessionManager {
+    private var jumpClient: SSHClient?
     private var client: SSHClient?
     private var writer: TTYStdinWriter?
+    private var forwarders: [LocalPortForwarder] = []
     private var sessionTask: Task<Void, Never>?
     private var sessionGeneration: UInt64 = 0
     private var ptyCols: Int = 52
@@ -130,10 +139,17 @@ actor SshSessionManager {
         connected
     }
 
+    func openSftp() async throws -> SFTPClient? {
+        guard let client, connected else { return nil }
+        return try await client.openSFTP()
+    }
+
     func start(
         target: SshTarget,
         password: String?,
         privateKey: Curve25519.Signing.PrivateKey?,
+        jumpHop: JumpHopConfig? = nil,
+        localForwards: [LocalForward] = [],
         cols: Int,
         rows: Int,
         onConfirmHostKey: @escaping @Sendable (_ title: String, _ message: String) async -> Bool,
@@ -161,22 +177,65 @@ actor SshSessionManager {
                     authMethod = { .passwordBased(username: target.user, password: pw) }
                 }
 
-                let delegate = TofuHostKeyDelegate(host: target.host, port: target.port, confirm: onConfirmHostKey)
-                var settings = SSHClientSettings(
+                let targetDelegate = TofuHostKeyDelegate(host: target.host, port: target.port, confirm: onConfirmHostKey)
+                var targetSettings = SSHClientSettings(
                     host: target.host,
                     port: target.port,
                     authenticationMethod: authMethod,
-                    hostKeyValidator: .custom(delegate)
+                    hostKeyValidator: .custom(targetDelegate)
                 )
-                settings.algorithms = .all
-                settings.connectTimeout = .seconds(15)
+                targetSettings.algorithms = .all
+                targetSettings.connectTimeout = .seconds(15)
 
-                let sshClient = try await SSHClient.connect(to: settings)
+                let sshClient: SSHClient
+                if let jump = jumpHop {
+                    let jumpBytes = Array("[ssh] Opening jump host \(jump.target.display)...\r\n".utf8)
+                    onBytes(jumpBytes)
+                    let jumpAuth: @Sendable () -> SSHAuthenticationMethod
+                    if let jKey = jump.privateKey {
+                        jumpAuth = { .ed25519(username: jump.target.user, privateKey: jKey) }
+                    } else {
+                        let jPw = jump.password ?? ""
+                        jumpAuth = { .passwordBased(username: jump.target.user, password: jPw) }
+                    }
+                    let jumpDelegate = TofuHostKeyDelegate(host: jump.target.host, port: jump.target.port, confirm: onConfirmHostKey)
+                    var jumpSettings = SSHClientSettings(
+                        host: jump.target.host,
+                        port: jump.target.port,
+                        authenticationMethod: jumpAuth,
+                        hostKeyValidator: .custom(jumpDelegate)
+                    )
+                    jumpSettings.algorithms = .all
+                    jumpSettings.connectTimeout = .seconds(15)
+
+                    let outer = try await SSHClient.connect(to: jumpSettings)
+                    guard await self.isCurrent(gen) else {
+                        try? await outer.close()
+                        return
+                    }
+                    await self.setJumpClient(outer, generation: gen)
+                    sshClient = try await outer.jump(to: targetSettings)
+                } else {
+                    sshClient = try await SSHClient.connect(to: targetSettings)
+                }
+
                 guard await self.isCurrent(gen) else {
                     try? await sshClient.close()
                     return
                 }
                 await self.setClient(sshClient, generation: gen)
+
+                // Start loopback-only -L port forwarders
+                for rule in localForwards {
+                    let fwd = LocalPortForwarder(rule: rule)
+                    do {
+                        try await fwd.start(using: sshClient)
+                        await self.addForwarder(fwd, generation: gen)
+                        onBytes(Array("[ssh] Forwarding 127.0.0.1:\(rule.localPort) -> \(rule.remoteHost):\(rule.remotePort)\r\n".utf8))
+                    } catch {
+                        onBytes(Array("[ssh] Forward failed (\(rule.specString)): \(error.localizedDescription)\r\n".utf8))
+                    }
+                }
 
                 let initialSize = await self.currentSize()
                 let ptyReq = SSHChannelRequestEvent.PseudoTerminalRequest(
@@ -246,10 +305,23 @@ actor SshSessionManager {
         }
         sessionTask?.cancel()
         sessionTask = nil
-        let existing = client
-        clearSession()
-        if let existing {
-            try? await existing.close()
+        let existingForwarders = forwarders
+        let existingClient = client
+        let existingJump = jumpClient
+        forwarders = []
+        writer = nil
+        client = nil
+        jumpClient = nil
+        connected = false
+
+        for fwd in existingForwarders {
+            await fwd.stop()
+        }
+        if let existingClient {
+            try? await existingClient.close()
+        }
+        if let existingJump {
+            try? await existingJump.close()
         }
     }
 
@@ -257,9 +329,19 @@ actor SshSessionManager {
         sessionGeneration == gen
     }
 
+    private func setJumpClient(_ c: SSHClient, generation: UInt64) {
+        guard sessionGeneration == generation else { return }
+        self.jumpClient = c
+    }
+
     private func setClient(_ c: SSHClient, generation: UInt64) {
         guard sessionGeneration == generation else { return }
         self.client = c
+    }
+
+    private func addForwarder(_ fwd: LocalPortForwarder, generation: UInt64) {
+        guard sessionGeneration == generation else { return }
+        self.forwarders.append(fwd)
     }
 
     private func setWriter(_ w: TTYStdinWriter, generation: UInt64) {
@@ -272,9 +354,23 @@ actor SshSessionManager {
         (ptyCols, ptyRows)
     }
 
-    private func clearSession() {
+    private func clearSession() async {
+        let existingForwarders = forwarders
+        let existingClient = client
+        let existingJump = jumpClient
+        forwarders = []
         writer = nil
         client = nil
+        jumpClient = nil
         connected = false
+        for fwd in existingForwarders {
+            await fwd.stop()
+        }
+        if let existingClient {
+            try? await existingClient.close()
+        }
+        if let existingJump {
+            try? await existingJump.close()
+        }
     }
 }

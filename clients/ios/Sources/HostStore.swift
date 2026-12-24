@@ -78,6 +78,39 @@ struct SshTarget: Equatable, Hashable {
     }
 }
 
+struct LocalForward: Codable, Equatable, Hashable, Identifiable {
+    var id: String { "\(localPort):\(remoteHost):\(remotePort)" }
+    let localPort: Int
+    let remoteHost: String
+    let remotePort: Int
+
+    var specString: String { "\(localPort):\(remoteHost):\(remotePort)" }
+
+    static func parseInput(_ raw: String) -> Result<[LocalForward], SshValidationError> {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return .success([]) }
+        let items = trimmed.split(whereSeparator: { $0 == "," || $0 == ";" || $0.isWhitespace })
+        if items.count > 16 {
+            return .failure(.invalid("Max 16 port forwards allowed"))
+        }
+        var out: [LocalForward] = []
+        for item in items {
+            let parts = item.split(separator: ":")
+            guard parts.count == 3,
+                  let lp = Int(parts[0]), (1024...65535).contains(lp),
+                  let rp = Int(parts[2]), (1...65535).contains(rp) else {
+                return .failure(.invalid("Invalid forward '\(item)' (use local:host:remote, local >= 1024)"))
+            }
+            let host = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if case .failure = SshTarget.validate(user: "u", host: host, port: rp) {
+                return .failure(.invalid("Invalid forward host: \(host)"))
+            }
+            out.append(LocalForward(localPort: lp, remoteHost: host, remotePort: rp))
+        }
+        return .success(out)
+    }
+}
+
 enum SshValidationError: LocalizedError {
     case invalid(String)
     var errorDescription: String? {
@@ -94,6 +127,48 @@ struct SavedHost: Codable, Identifiable, Equatable {
     let host: String
     let port: Int
     let keyId: String?
+    let jumpHostId: String?
+    let localForwards: [LocalForward]
+    let autoReconnect: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, user, host, port, keyId, jumpHostId, localForwards, autoReconnect
+    }
+
+    init(
+        id: String,
+        label: String,
+        user: String,
+        host: String,
+        port: Int,
+        keyId: String? = nil,
+        jumpHostId: String? = nil,
+        localForwards: [LocalForward] = [],
+        autoReconnect: Bool = true
+    ) {
+        self.id = id
+        self.label = label
+        self.user = user
+        self.host = host
+        self.port = port
+        self.keyId = keyId
+        self.jumpHostId = jumpHostId
+        self.localForwards = localForwards
+        self.autoReconnect = autoReconnect
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = try c.decode(String.self, forKey: .label)
+        user = try c.decode(String.self, forKey: .user)
+        host = try c.decode(String.self, forKey: .host)
+        port = try c.decode(Int.self, forKey: .port)
+        keyId = try c.decodeIfPresent(String.self, forKey: .keyId)
+        jumpHostId = try c.decodeIfPresent(String.self, forKey: .jumpHostId)
+        localForwards = try c.decodeIfPresent([LocalForward].self, forKey: .localForwards) ?? []
+        autoReconnect = try c.decodeIfPresent(Bool.self, forKey: .autoReconnect) ?? true
+    }
 
     var target: SshTarget { SshTarget(user: user, host: host, port: port) }
     var subtitle: String { target.display }
@@ -123,8 +198,22 @@ final class HostStore: ObservableObject {
         }
     }
 
+    func findById(_ id: String) -> SavedHost? {
+        hosts.first { $0.id == id }
+    }
+
     @discardableResult
-    func upsert(label: String, user: String, host: String, port: Int, keyId: String?, existingId: String? = nil) -> Result<SavedHost, SshValidationError> {
+    func upsert(
+        label: String,
+        user: String,
+        host: String,
+        port: Int,
+        keyId: String?,
+        jumpHostId: String? = nil,
+        localForwards: [LocalForward] = [],
+        autoReconnect: Bool = true,
+        existingId: String? = nil
+    ) -> Result<SavedHost, SshValidationError> {
         switch SshTarget.validate(user: user, host: host, port: port) {
         case .failure(let err):
             return .failure(err)
@@ -132,7 +221,18 @@ final class HostStore: ObservableObject {
             let cleanLabel = String(label.trimmingCharacters(in: .whitespacesAndNewlines).prefix(Self.maxLabelLen))
             let finalLabel = cleanLabel.isEmpty ? valid.display : cleanLabel
             let id = existingId ?? UUID().uuidString
-            let entry = SavedHost(id: id, label: finalLabel, user: valid.user, host: valid.host, port: valid.port, keyId: keyId)
+            let safeJump = (jumpHostId == id) ? nil : jumpHostId
+            let entry = SavedHost(
+                id: id,
+                label: finalLabel,
+                user: valid.user,
+                host: valid.host,
+                port: valid.port,
+                keyId: keyId,
+                jumpHostId: safeJump,
+                localForwards: Array(localForwards.prefix(16)),
+                autoReconnect: autoReconnect
+            )
             var next = hosts
             if let idx = next.firstIndex(where: { $0.id == id }) {
                 next[idx] = entry
@@ -147,14 +247,79 @@ final class HostStore: ObservableObject {
         }
     }
 
+    func importFromSshConfig(_ configText: String) -> Int {
+        let parsed = SegoroCoreBridge.parseSshConfig(configText)
+        guard !parsed.isEmpty else { return 0 }
+        var next = hosts
+        var existingKeys = Set(next.map { "\($0.user)@\($0.host):\($0.port)" })
+        var aliasToId: [String: String] = [:]
+        for h in next { aliasToId[h.label] = h.id }
+        var pendingJumpAliases: [String: String] = [:]
+        var imported = 0
+
+        for item in parsed {
+            guard next.count < Self.maxHosts else { break }
+            let hostname = item.hostname ?? item.alias
+            let user = item.user ?? "root"
+            guard case .success(let valid) = SshTarget.validate(user: user, host: hostname, port: item.port) else {
+                continue
+            }
+            let dedupKey = "\(valid.user)@\(valid.host):\(valid.port)"
+            guard existingKeys.insert(dedupKey).inserted else { continue }
+
+            let forwards = item.local_forwards.compactMap { fwd -> LocalForward? in
+                guard (1024...65535).contains(fwd.local_port), (1...65535).contains(fwd.remote_port) else { return nil }
+                return LocalForward(localPort: fwd.local_port, remoteHost: fwd.remote_host, remotePort: fwd.remote_port)
+            }
+            let id = UUID().uuidString
+            let label = String(item.alias.prefix(Self.maxLabelLen))
+            let entry = SavedHost(id: id, label: label, user: valid.user, host: valid.host, port: valid.port, localForwards: forwards)
+            next.append(entry)
+            aliasToId[item.alias] = id
+            if let jump = item.proxy_jump, !jump.isEmpty {
+                pendingJumpAliases[id] = jump
+            }
+            imported += 1
+        }
+
+        if !pendingJumpAliases.isEmpty {
+            for idx in next.indices {
+                let h = next[idx]
+                if let alias = pendingJumpAliases[h.id], let jumpId = aliasToId[alias], jumpId != h.id {
+                    next[idx] = SavedHost(
+                        id: h.id,
+                        label: h.label,
+                        user: h.user,
+                        host: h.host,
+                        port: h.port,
+                        keyId: h.keyId,
+                        jumpHostId: jumpId,
+                        localForwards: h.localForwards,
+                        autoReconnect: h.autoReconnect
+                    )
+                }
+            }
+        }
+
+        if imported > 0 {
+            save(next)
+        }
+        return imported
+    }
+
     func delete(id: String) {
-        save(hosts.filter { $0.id != id })
+        let updated = hosts.filter { $0.id != id }.map { h in
+            h.jumpHostId == id
+                ? SavedHost(id: h.id, label: h.label, user: h.user, host: h.host, port: h.port, keyId: h.keyId, jumpHostId: nil, localForwards: h.localForwards, autoReconnect: h.autoReconnect)
+                : h
+        }
+        save(updated)
     }
 
     func clearKeyReferences(keyId: String) {
         let updated = hosts.map {
             $0.keyId == keyId
-                ? SavedHost(id: $0.id, label: $0.label, user: $0.user, host: $0.host, port: $0.port, keyId: nil)
+                ? SavedHost(id: $0.id, label: $0.label, user: $0.user, host: $0.host, port: $0.port, keyId: nil, jumpHostId: $0.jumpHostId, localForwards: $0.localForwards, autoReconnect: $0.autoReconnect)
                 : $0
         }
         save(updated)

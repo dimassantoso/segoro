@@ -1,0 +1,83 @@
+name: CI Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  rust-and-guardrails:
+    name: Rust Tests, FFI Parity & Security Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev libgtk-3-dev libxml2-utils
+
+      - name: Install Rust Android target
+        run: rustup target add aarch64-linux-android
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Check segoro-core for Android and isolated offline zero-dep build
+        run: |
+          cargo check -p segoro-core --target aarch64-linux-android
+          TMP_WS="$(mktemp -d)"
+          trap 'rm -rf "$TMP_WS"' EXIT
+          mkdir -p "$TMP_WS/crates"
+          cp -R crates/segoro-core "$TMP_WS/crates/segoro-core"
+          grep -v 'segoro-desktop' Cargo.toml > "$TMP_WS/Cargo.toml"
+          cargo check --manifest-path "$TMP_WS/Cargo.toml" -p segoro-core --offline --target aarch64-linux-android
+
+      - name: Check segoro-desktop
+        run: cargo check -p segoro-desktop
+
+      - name: Verify JNI and C-ABI symbol parity
+        run: |
+          KT_SYMS=$(grep -oE 'external fun native[A-Za-z0-9_]+' clients/android/app/src/main/java/com/segoro/terminal/core/NativeBridge.kt | awk '{print $3}' | sort)
+          RS_SYMS=$(grep -oE 'Java_com_segoro_terminal_core_NativeBridge_native[A-Za-z0-9_]+' crates/segoro-core/src/ffi/jni.rs | sed 's/Java_com_segoro_terminal_core_NativeBridge_//' | sort)
+          diff -u <(echo "$KT_SYMS") <(echo "$RS_SYMS")
+
+          H_SYMS=$(grep -oE 'segoro_[a-z0-9_]+\(' crates/segoro-core/include/segoro_core.h | tr -d '(' | sort)
+          C_SYMS=$(grep -oE 'pub (unsafe )?extern "C" fn segoro_[a-z0-9_]+' crates/segoro-core/src/ffi/c_abi.rs | awk '{print $NF}' | sort)
+          diff -u <(echo "$H_SYMS") <(echo "$C_SYMS")
+
+      - name: Validate XML, shell scripts, YAML, and UI guardrails
+        run: |
+          xmllint --noout clients/android/app/src/main/AndroidManifest.xml
+          grep -q 'allowBackup="false"' clients/android/app/src/main/AndroidManifest.xml
+          grep -q 'usesCleartextTraffic="false"' clients/android/app/src/main/AndroidManifest.xml
+          bash -n scripts/*.sh
+          ruby -ryaml -e 'YAML.load_file("clients/ios/project.yml"); YAML.load_file(".github/workflows/ci.yml"); YAML.load_file(".github/workflows/release.yml")'
+          if grep -rn '—' clients/android/app/src/main/java clients/ios/Sources; then
+            echo "::error::Em dash found in mobile UI sources"
+            exit 1
+          fi
+
+  swift-syntax:
+    name: Swift Syntax Check
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Parse all iOS Swift sources
+        run: swiftc -parse clients/ios/Sources/*.swift

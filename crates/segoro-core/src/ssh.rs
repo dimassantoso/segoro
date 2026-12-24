@@ -164,6 +164,14 @@ impl SavedServer {
     }
 }
 
+/// Local TCP port forward rule (`-L 127.0.0.1:local_port:remote_host:remote_port`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalForwardSpec {
+    pub local_port: u16,
+    pub remote_host: String,
+    pub remote_port: u16,
+}
+
 /// Discovered host entry parsed from `~/.ssh/config` or `~/.ssh/known_hosts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredSshHost {
@@ -171,6 +179,8 @@ pub struct DiscoveredSshHost {
     pub hostname: Option<String>,
     pub user: Option<String>,
     pub port: u16,
+    pub proxy_jump: Option<String>,
+    pub local_forwards: Vec<LocalForwardSpec>,
     pub source: &'static str,
 }
 
@@ -366,6 +376,158 @@ pub fn save_servers(servers: &[SavedServer]) -> Result<(), String> {
     fs::write(&path, out).map_err(|e| e.to_string())
 }
 
+/// Parse an OpenSSH `config` text safely (bounded, injection-proof, zero deps).
+/// Supports `Host`, `HostName`, `User`, `Port`, `ProxyJump`, and `LocalForward`.
+pub fn parse_ssh_config_text(text: &str) -> Vec<DiscoveredSshHost> {
+    let bounded = if text.len() > MAX_CONFIG_FILE_BYTES {
+        let mut end = MAX_CONFIG_FILE_BYTES;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+
+    let mut results = Vec::new();
+    let mut seen = HashSet::new();
+    let mut current: Option<DiscoveredSshHost> = None;
+
+    for raw_line in bounded.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (key, val_rest) = if let Some((k, v)) = line.split_once('=') {
+            let kt = k.trim();
+            if !kt.contains(char::is_whitespace) {
+                (kt, v.trim())
+            } else {
+                let mut parts = line.splitn(2, char::is_whitespace);
+                (
+                    parts.next().unwrap_or(""),
+                    parts.next().unwrap_or("").trim(),
+                )
+            }
+        } else {
+            let mut parts = line.splitn(2, char::is_whitespace);
+            (
+                parts.next().unwrap_or(""),
+                parts.next().unwrap_or("").trim(),
+            )
+        };
+        if key.is_empty() || val_rest.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = val_rest.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+
+        match key.to_ascii_lowercase().as_str() {
+            "host" => {
+                if let Some(entry) = current.take() {
+                    if seen.insert(entry.alias.clone()) && results.len() < 200 {
+                        results.push(entry);
+                    }
+                }
+                let alias = tokens[0];
+                if !alias.contains('*')
+                    && !alias.contains('?')
+                    && !alias.contains('!')
+                    && validate_hostname(alias).is_ok()
+                {
+                    current = Some(DiscoveredSshHost {
+                        alias: alias.to_string(),
+                        hostname: None,
+                        user: None,
+                        port: 22,
+                        proxy_jump: None,
+                        local_forwards: Vec::new(),
+                        source: "~/.ssh/config",
+                    });
+                }
+            }
+            "hostname" => {
+                if let Some(ref mut entry) = current {
+                    if let Ok(valid) = validate_hostname(tokens[0]) {
+                        entry.hostname = Some(valid);
+                    }
+                }
+            }
+            "user" => {
+                if let Some(ref mut entry) = current {
+                    if let Ok(Some(valid)) = validate_optional_username(tokens[0]) {
+                        entry.user = Some(valid);
+                    }
+                }
+            }
+            "port" => {
+                if let Some(ref mut entry) = current {
+                    if let Ok(p) = tokens[0].parse::<u16>() {
+                        if p > 0 {
+                            entry.port = p;
+                        }
+                    }
+                }
+            }
+            "proxyjump" => {
+                if let Some(ref mut entry) = current {
+                    let jump = tokens[0].trim();
+                    if !jump.eq_ignore_ascii_case("none")
+                        && !jump.starts_with('-')
+                        && jump.len() <= 128
+                        && jump
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '-' | '_' | ':'))
+                    {
+                        entry.proxy_jump = Some(jump.to_string());
+                    }
+                }
+            }
+            "localforward" => {
+                if let Some(ref mut entry) = current {
+                    if tokens.len() >= 2 && entry.local_forwards.len() < 16 {
+                        if let Some(spec) = parse_local_forward_tokens(tokens[0], tokens[1]) {
+                            entry.local_forwards.push(spec);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(entry) = current {
+        if seen.insert(entry.alias.clone()) && results.len() < 200 {
+            results.push(entry);
+        }
+    }
+    results
+}
+
+fn parse_local_forward_tokens(bind_spec: &str, dest_spec: &str) -> Option<LocalForwardSpec> {
+    let local_port_str = bind_spec
+        .rsplit_once(':')
+        .map(|(_, p)| p)
+        .unwrap_or(bind_spec);
+    let local_port = local_port_str.parse::<u16>().ok()?;
+    if local_port < 1024 {
+        return None;
+    }
+    let (rhost, rport_str) = dest_spec.rsplit_once(':')?;
+    let clean_host = rhost.trim_matches(|c| c == '[' || c == ']');
+    let valid_host = validate_hostname(clean_host).ok()?;
+    let remote_port = rport_str.parse::<u16>().ok()?;
+    if remote_port == 0 {
+        return None;
+    }
+    Some(LocalForwardSpec {
+        local_port,
+        remote_host: valid_host,
+        remote_port,
+    })
+}
+
 /// Discover SSH hosts safely from `~/.ssh/config` and `~/.ssh/known_hosts` (read-only, bounded).
 pub fn discover_ssh_hosts() -> Vec<DiscoveredSshHost> {
     let mut results = Vec::new();
@@ -381,62 +543,7 @@ pub fn discover_ssh_hosts() -> Vec<DiscoveredSshHost> {
     if let Ok(meta) = fs::metadata(&cfg_path) {
         if (meta.len() as usize) <= MAX_CONFIG_FILE_BYTES {
             if let Ok(text) = fs::read_to_string(&cfg_path) {
-                let mut current: Option<DiscoveredSshHost> = None;
-                for raw_line in text.lines() {
-                    let line = raw_line.split('#').next().unwrap_or("").trim();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    let mut parts = line.split_whitespace();
-                    let Some(key) = parts.next() else { continue };
-                    let rest: Vec<&str> = parts.collect();
-                    if rest.is_empty() {
-                        continue;
-                    }
-                    match key.to_ascii_lowercase().as_str() {
-                        "host" => {
-                            if let Some(entry) = current.take() {
-                                if seen.insert(entry.alias.clone()) {
-                                    results.push(entry);
-                                }
-                            }
-                            let alias = rest[0];
-                            if !alias.contains('*')
-                                && !alias.contains('?')
-                                && validate_hostname(alias).is_ok()
-                            {
-                                current = Some(DiscoveredSshHost {
-                                    alias: alias.to_string(),
-                                    hostname: None,
-                                    user: None,
-                                    port: 22,
-                                    source: "~/.ssh/config",
-                                });
-                            }
-                        }
-                        "hostname" => {
-                            if let Some(ref mut entry) = current {
-                                entry.hostname = Some(rest[0].to_string());
-                            }
-                        }
-                        "user" => {
-                            if let Some(ref mut entry) = current {
-                                entry.user = Some(rest[0].to_string());
-                            }
-                        }
-                        "port" => {
-                            if let Some(ref mut entry) = current {
-                                if let Ok(p) = rest[0].parse::<u16>() {
-                                    if p > 0 {
-                                        entry.port = p;
-                                    }
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some(entry) = current {
+                for entry in parse_ssh_config_text(&text) {
                     if seen.insert(entry.alias.clone()) {
                         results.push(entry);
                     }
@@ -473,6 +580,8 @@ pub fn discover_ssh_hosts() -> Vec<DiscoveredSshHost> {
                                 hostname: Some(host.to_string()),
                                 user: None,
                                 port,
+                                proxy_jump: None,
+                                local_forwards: Vec::new(),
                                 source: "known_hosts",
                             });
                         }
@@ -483,4 +592,40 @@ pub fn discover_ssh_hosts() -> Vec<DiscoveredSshHost> {
     }
 
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ssh_config_with_jump_and_local_forward() {
+        let cfg = r#"
+Host *
+    ServerAliveInterval 15
+
+Host bastion
+    HostName 203.0.113.10
+    User ops
+    Port 2222
+
+Host app-prod
+    HostName 10.0.1.50
+    User deploy
+    ProxyJump bastion
+    LocalForward 127.0.0.1:8080 127.0.0.1:80
+    LocalForward 5432 10.0.1.60:5432
+"#;
+        let hosts = parse_ssh_config_text(cfg);
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].alias, "bastion");
+        assert_eq!(hosts[0].hostname.as_deref(), Some("203.0.113.10"));
+        assert_eq!(hosts[0].port, 2222);
+        assert_eq!(hosts[1].alias, "app-prod");
+        assert_eq!(hosts[1].proxy_jump.as_deref(), Some("bastion"));
+        assert_eq!(hosts[1].local_forwards.len(), 2);
+        assert_eq!(hosts[1].local_forwards[0].local_port, 8080);
+        assert_eq!(hosts[1].local_forwards[0].remote_port, 80);
+        assert_eq!(hosts[1].local_forwards[1].remote_host, "10.0.1.60");
+    }
 }

@@ -17,6 +17,10 @@ struct ParsedFrame: Equatable {
     let altScreen: Bool
     let mouseMode: Int
     let defaultBgHex: UInt32
+    let appCursorKeys: Bool
+    let bracketedPaste: Bool
+    let bellCount: UInt64
+    let title: String
     let lines: [[RenderRun]]
 
     var defaultBgColor: UIColor {
@@ -56,6 +60,18 @@ enum FrameParser {
         let defaultBgHex = headerParts.count > 8
             ? (UInt32(headerParts[8], radix: 16) ?? defaultBgRGB)
             : defaultBgRGB
+        let modeFlags = headerParts.count > 9 ? (UInt8(headerParts[9]) ?? 0) : 0
+        let appCursorKeys = (modeFlags & 1) != 0
+        let bracketedPaste = (modeFlags & 2) != 0
+        let bellCount = headerParts.count > 10 ? (UInt64(headerParts[10]) ?? 0) : 0
+        let title: String
+        if headerParts.count > 11, !headerParts[11].isEmpty,
+           let data = Data(base64Encoded: String(headerParts[11])),
+           let decoded = String(data: data, encoding: .utf8) {
+            title = decoded
+        } else {
+            title = ""
+        }
 
         var lines: [[RenderRun]] = []
         lines.reserveCapacity(rows)
@@ -81,6 +97,10 @@ enum FrameParser {
             altScreen: altScreen,
             mouseMode: mouseMode,
             defaultBgHex: defaultBgHex,
+            appCursorKeys: appCursorKeys,
+            bracketedPaste: bracketedPaste,
+            bellCount: bellCount,
+            title: title,
             lines: lines
         )
     }

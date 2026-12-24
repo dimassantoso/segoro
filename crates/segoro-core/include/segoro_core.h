@@ -22,6 +22,8 @@ char *segoro_take_clipboard(SegoroHandle *handle);
 char *segoro_search_scrollback_json(SegoroHandle *handle, const char *query_utf8);
 int segoro_set_profile(SegoroHandle *handle, int index);
 char *segoro_profile_names_json(void);
+char *segoro_parse_ssh_config_json(const char *config_utf8);
+char *segoro_format_paste(SegoroHandle *handle, const char *text_utf8);
 void segoro_string_free(char *ptr);
 
 #ifdef __cplusplus

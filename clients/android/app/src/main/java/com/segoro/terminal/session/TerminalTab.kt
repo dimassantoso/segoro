@@ -28,8 +28,14 @@ class TerminalTab(
     val localLine = StringBuilder()
     var historyIndex = -1
     var sshLabel: String? = null
+    var remoteTitle: String? = null
     var lastSshTarget: SshTarget? = null
     var lastKeyId: String? = null
+    var lastJumpHostId: String? = null
+    var lastLocalForwards: List<LocalForward> = emptyList()
+    var lastAutoReconnect: Boolean = true
+    var lastBellCount: Long = 0L
+    var reconnectAttempts: Int = 0
 
     @Volatile var isClosed: Boolean = false
         private set
@@ -62,6 +68,8 @@ class TerminalTab(
     fun searchScrollbackJson(query: String): String? = NativeBridge.searchScrollbackJson(rustHandle, query)
 
     fun setProfile(index: Int): Boolean = NativeBridge.setProfile(rustHandle, index)
+
+    fun formatPaste(text: String): String = NativeBridge.formatPaste(rustHandle, text)
 
     fun close() {
         isClosed = true

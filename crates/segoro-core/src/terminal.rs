@@ -4,6 +4,7 @@ use crate::profiles::{
     color_from_256, Rgb, TerminalProfile, DEFAULT_COLS, DEFAULT_ROWS, DEFAULT_SCROLLBACK_LINES,
     MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS, TAB_STOP_INTERVAL,
 };
+use crate::unicode_width::char_display_width;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TermColor {
@@ -71,6 +72,8 @@ impl Default for CellAttrs {
 pub struct Cell {
     pub ch: char,
     pub attrs: CellAttrs,
+    /// True for the trailing cell of a 2-column wide character (CJK/Emoji).
+    pub wide_continuation: bool,
 }
 
 impl Default for Cell {
@@ -78,6 +81,7 @@ impl Default for Cell {
         Self {
             ch: ' ',
             attrs: CellAttrs::default(),
+            wide_continuation: false,
         }
     }
 }
@@ -345,7 +349,11 @@ impl TerminalEmulator {
     pub fn visible_text(&self) -> String {
         let mut out = String::new();
         for (i, row) in self.grid.iter().enumerate() {
-            let line: String = row.iter().map(|c| c.ch).collect();
+            let line: String = row
+                .iter()
+                .filter(|c| !c.wide_continuation)
+                .map(|c| c.ch)
+                .collect();
             out.push_str(line.trim_end());
             if i + 1 < self.grid.len() {
                 out.push('\n');
@@ -556,22 +564,60 @@ impl TerminalEmulator {
         }
     }
 
+    fn clear_wide_overlap(&mut self, row: usize, col: usize) {
+        if row >= self.rows || col >= self.cols {
+            return;
+        }
+        if self.grid[row][col].wide_continuation && col > 0 {
+            self.grid[row][col - 1] = Cell::default();
+            self.grid[row][col] = Cell::default();
+        } else if col + 1 < self.cols && self.grid[row][col + 1].wide_continuation {
+            self.grid[row][col + 1] = Cell::default();
+        }
+    }
+
     fn put_char(&mut self, ch: char) {
+        let width = char_display_width(ch);
+        if width == 0 {
+            return;
+        }
         if self.wrap_pending {
             self.wrap_pending = false;
             self.cursor_col = 0;
             self.line_feed();
         }
+        if width == 2 && self.cursor_col + 1 >= self.cols && self.cols >= 2 {
+            if self.cursor_row < self.rows && self.cursor_col < self.cols {
+                self.clear_wide_overlap(self.cursor_row, self.cursor_col);
+                self.grid[self.cursor_row][self.cursor_col] = Cell::default();
+            }
+            self.cursor_col = 0;
+            self.line_feed();
+        }
         if self.cursor_row < self.rows && self.cursor_col < self.cols {
-            self.grid[self.cursor_row][self.cursor_col] = Cell {
+            let r = self.cursor_row;
+            let c = self.cursor_col;
+            self.clear_wide_overlap(r, c);
+            self.grid[r][c] = Cell {
                 ch,
                 attrs: self.attrs,
+                wide_continuation: false,
             };
+            if width == 2 && c + 1 < self.cols {
+                self.clear_wide_overlap(r, c + 1);
+                self.grid[r][c + 1] = Cell {
+                    ch: ' ',
+                    attrs: self.attrs,
+                    wide_continuation: true,
+                };
+            }
         }
-        if self.cursor_col + 1 >= self.cols {
+        let advance = if width == 2 && self.cols >= 2 { 2 } else { 1 };
+        if self.cursor_col + advance >= self.cols {
+            self.cursor_col = self.cols.saturating_sub(1);
             self.wrap_pending = true;
         } else {
-            self.cursor_col += 1;
+            self.cursor_col += advance;
         }
     }
 
@@ -786,6 +832,7 @@ impl TerminalEmulator {
                         bg: self.attrs.bg,
                         ..CellAttrs::default()
                     },
+                    wide_continuation: false,
                 };
                 match mode {
                     0 => {
@@ -826,6 +873,7 @@ impl TerminalEmulator {
                         bg: self.attrs.bg,
                         ..CellAttrs::default()
                     },
+                    wide_continuation: false,
                 };
                 let r = self.cursor_row;
                 match mode {
@@ -1080,6 +1128,25 @@ mod tests {
         // Older match in scrollback
         assert!(hits[1].scroll_back > 0);
         assert_eq!(hits[1].col, 6);
+    }
+
+    #[test]
+    fn wide_chars_advance_two_cols_and_wrap_cleanly() {
+        let mut emu = TerminalEmulator::new(20, 4);
+        emu.feed("日本語🚀ok".as_bytes());
+        assert_eq!(emu.cursor_col, 10);
+        assert!(emu.grid[0][1].wide_continuation);
+        assert!(!emu.grid[0][2].wide_continuation);
+        assert_eq!(emu.visible_text().lines().next(), Some("日本語🚀ok"));
+    }
+
+    #[test]
+    fn bell_and_decckm_and_osc_title_tracked() {
+        let mut emu = TerminalEmulator::new(40, 10);
+        emu.feed(b"\x1b[?1h\x1b]2;tmux:prod\x07\x07");
+        assert!(emu.app_cursor_keys);
+        assert_eq!(emu.title, "tmux:prod");
+        assert_eq!(emu.bell_count, 1);
     }
 }
 

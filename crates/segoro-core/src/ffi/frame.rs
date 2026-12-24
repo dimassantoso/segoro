@@ -12,7 +12,33 @@ fn format_hex_rgb(r: u8, g: u8, b: u8) -> [u8; 6] {
     ]
 }
 
-/// Encode the visible viewport (with ANSI 16/256/truecolor runs + cursor metadata)
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i] as u32;
+        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+/// Encode the visible viewport (with ANSI 16/256/truecolor runs + cursor & mode metadata)
 /// into the compact line-oriented wire format consumed by mobile canvas renderers.
 pub(crate) fn render_frame_string(bridge: &MobileTerminalBridge, scroll_back: usize) -> String {
     let emu = &bridge.emulator;
@@ -41,9 +67,18 @@ pub(crate) fn render_frame_string(bridge: &MobileTerminalBridge, scroll_back: us
     );
     let bg_hex_str = std::str::from_utf8(&bg_hex).unwrap_or("000000");
 
-    let mut out = String::with_capacity(rows * (cols + 16) + 80);
+    let mut mode_flags: u8 = 0;
+    if emu.app_cursor_keys {
+        mode_flags |= 1;
+    }
+    if emu.bracketed_paste {
+        mode_flags |= 2;
+    }
+    let title_b64 = encode_base64(emu.title.as_bytes());
+
+    let mut out = String::with_capacity(rows * (cols + 16) + 128);
     out.push_str(&format!(
-        "{},{},{},{},{},{},{},{},{}\n",
+        "{},{},{},{},{},{},{},{},{},{},{},{}\n",
         cols,
         rows,
         emu.cursor_col,
@@ -57,6 +92,9 @@ pub(crate) fn render_frame_string(bridge: &MobileTerminalBridge, scroll_back: us
         if emu.alt_screen_active { 1 } else { 0 },
         mouse_mode,
         bg_hex_str,
+        mode_flags,
+        emu.bell_count,
+        title_b64,
     ));
 
     for r in 0..rows {
@@ -64,6 +102,9 @@ pub(crate) fn render_frame_string(bridge: &MobileTerminalBridge, scroll_back: us
         if let Some(line) = emu.line_at(start_line + r) {
             for c in 0..cols {
                 let cell = line.get(c).copied().unwrap_or_default();
+                if cell.wide_continuation {
+                    continue;
+                }
                 let attrs = cell.attrs;
 
                 let fg_rgb = attrs.fg.resolve_fg(profile, attrs.bold);

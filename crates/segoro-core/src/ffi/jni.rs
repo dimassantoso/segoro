@@ -5,9 +5,9 @@ use std::os::raw::{c_char, c_int, c_void};
 
 use crate::ffi::c_abi::{
     segoro_autocomplete_json, segoro_clear, segoro_create, segoro_destroy, segoro_feed_bytes,
-    segoro_profile_names_json, segoro_render_frame, segoro_resize, segoro_search_scrollback_json,
-    segoro_set_profile, segoro_string_free, segoro_take_clipboard, segoro_visible_text,
-    SegoroHandle,
+    segoro_format_paste, segoro_parse_ssh_config_json, segoro_profile_names_json,
+    segoro_render_frame, segoro_resize, segoro_search_scrollback_json, segoro_set_profile,
+    segoro_string_free, segoro_take_clipboard, segoro_visible_text, SegoroHandle,
 };
 
 #[repr(C)]
@@ -223,6 +223,55 @@ pub unsafe extern "C" fn Java_com_segoro_terminal_core_NativeBridge_nativeProfil
         return std::ptr::null_mut();
     }
     let vtable = &**env;
+    let jstr = (vtable.new_string_utf)(env, ptr);
+    segoro_string_free(ptr);
+    jstr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_segoro_terminal_core_NativeBridge_nativeParseSshConfigJson(
+    env: *mut *const JNINativeInterface,
+    _obj: *mut c_void,
+    jconfig: *mut c_void,
+) -> *mut c_void {
+    if env.is_null() || jconfig.is_null() {
+        return std::ptr::null_mut();
+    }
+    let vtable = &**env;
+    let chars = (vtable.get_string_utf_chars)(env, jconfig, std::ptr::null_mut());
+    if chars.is_null() {
+        return std::ptr::null_mut();
+    }
+    let json_ptr = segoro_parse_ssh_config_json(chars);
+    (vtable.release_string_utf_chars)(env, jconfig, chars);
+    if json_ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    let jstr = (vtable.new_string_utf)(env, json_ptr);
+    segoro_string_free(json_ptr);
+    jstr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_segoro_terminal_core_NativeBridge_nativeFormatPaste(
+    env: *mut *const JNINativeInterface,
+    _obj: *mut c_void,
+    handle: i64,
+    jtext: *mut c_void,
+) -> *mut c_void {
+    if env.is_null() || handle == 0 || jtext.is_null() {
+        return std::ptr::null_mut();
+    }
+    let vtable = &**env;
+    let chars = (vtable.get_string_utf_chars)(env, jtext, std::ptr::null_mut());
+    if chars.is_null() {
+        return std::ptr::null_mut();
+    }
+    let ptr = segoro_format_paste(handle as usize as *mut SegoroHandle, chars);
+    (vtable.release_string_utf_chars)(env, jtext, chars);
+    if ptr.is_null() {
+        return std::ptr::null_mut();
+    }
     let jstr = (vtable.new_string_utf)(env, ptr);
     segoro_string_free(ptr);
     jstr

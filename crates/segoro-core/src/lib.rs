@@ -9,6 +9,7 @@ pub mod profiles;
 pub mod pty;
 pub mod ssh;
 pub mod terminal;
+pub mod unicode_width;
 
 pub use ffi::c_abi::*;
 

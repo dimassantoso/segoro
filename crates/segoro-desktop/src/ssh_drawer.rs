@@ -326,6 +326,53 @@ impl SegoroApp {
                     ui.add_space(3.0);
                 }
             }
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("Quick Snippets ({})", self.snippets.len()))
+                    .strong()
+                    .size(12.0)
+                    .color(Color32::from_rgb(190, 210, 240)),
+            );
+            let mut run_snippet: Option<String> = None;
+            let mut del_snippet: Option<usize> = None;
+            for (idx, (label, cmd)) in self.snippets.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new(label).monospace().size(11.0)).clicked() {
+                        run_snippet = Some(format!("{}\r", cmd));
+                    }
+                    if ui.small_button("x").clicked() {
+                        del_snippet = Some(idx);
+                    }
+                });
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.new_snippet_label).desired_width(80.0).hint_text("Label"));
+                ui.add(egui::TextEdit::singleline(&mut self.new_snippet_cmd).desired_width(120.0).hint_text("Command"));
+                if ui.small_button("+").clicked() && !self.new_snippet_cmd.trim().is_empty() {
+                    let lbl = if self.new_snippet_label.trim().is_empty() {
+                        self.new_snippet_cmd.trim().chars().take(18).collect()
+                    } else {
+                        self.new_snippet_label.trim().to_string()
+                    };
+                    self.snippets.push((lbl, self.new_snippet_cmd.trim().to_string()));
+                    self.new_snippet_label.clear();
+                    self.new_snippet_cmd.clear();
+                    crate::app::save_desktop_snippets(&self.snippets);
+                }
+            });
+            if let Some(i) = del_snippet {
+                self.snippets.remove(i);
+                crate::app::save_desktop_snippets(&self.snippets);
+            }
+            if let Some(payload) = run_snippet {
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    tab.send_bytes(payload.as_bytes());
+                }
+            }
         });
 
         if let Some(i) = remove_idx {

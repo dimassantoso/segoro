@@ -1,8 +1,11 @@
 import SwiftUI
 import UIKit
 
-/// Owns open tabs, shared command history, saved hosts, Keychain keys, and persisted UI settings.
+/// Owns open tabs, shared command history, saved hosts, Keychain keys, snippets,
+/// background grace task management, and network-recovery auto-reconnect.
 struct TerminalScreenView: View {
+    @Environment(\.scenePhase) private var scenePhase
+
     @AppStorage("segoro_font_size") private var fontSize: Double = 13.0
     @AppStorage("segoro_profile_index") private var profileIndex: Int = 0
     @AppStorage("segoro_last_target") private var lastTarget: String = ""
@@ -10,11 +13,14 @@ struct TerminalScreenView: View {
 
     @StateObject private var hostStore = HostStore()
     @StateObject private var keyManager = KeychainKeyManager()
+    @StateObject private var snippetStore = SnippetStore()
+    @StateObject private var networkMonitor = NetworkMonitor()
 
     @State private var tabs: [TerminalTab] = []
     @State private var activeID: UUID = UUID()
     @State private var history: [String] = []
     @State private var profileNames: [String] = ["True Black"]
+    @State private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
 
     var body: some View {
         Group {
@@ -24,6 +30,7 @@ struct TerminalScreenView: View {
                     tabs: tabs,
                     hostStore: hostStore,
                     keyManager: keyManager,
+                    snippetStore: snippetStore,
                     profileNames: profileNames,
                     profileIndex: $profileIndex,
                     fontSize: $fontSize,
@@ -47,6 +54,70 @@ struct TerminalScreenView: View {
                 tabs = [first]
                 activeID = first.id
             }
+            networkMonitor.onNetworkRestored = {
+                autoReconnectEligibleTabs()
+            }
+            networkMonitor.start()
+        }
+        .onDisappear {
+            networkMonitor.stop()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                beginSshBackgroundGraceIfNeeded()
+            } else if phase == .active {
+                endBackgroundGrace()
+                autoReconnectEligibleTabs()
+            }
+        }
+    }
+
+    private func beginSshBackgroundGraceIfNeeded() {
+        guard tabs.contains(where: { $0.isSshConnected || $0.isConnecting }) else { return }
+        guard bgTaskID == .invalid else { return }
+        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "segoro-ssh") {
+            endBackgroundGrace()
+        }
+    }
+
+    private func endBackgroundGrace() {
+        if bgTaskID != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTaskID)
+            bgTaskID = .invalid
+        }
+    }
+
+    private func autoReconnectEligibleTabs() {
+        for tab in tabs {
+            guard !tab.isSshConnected && !tab.isConnecting,
+                  tab.lastAutoReconnect,
+                  tab.reconnectAttempts < 3,
+                  let target = tab.lastSshTarget,
+                  let keyId = tab.lastKeyId,
+                  let meta = keyManager.findMeta(id: keyId),
+                  !meta.requireBiometric,
+                  let privKey = keyManager.loadPrivateKey(id: keyId) else {
+                continue
+            }
+            var jumpHop: JumpHopConfig? = nil
+            if let jId = tab.lastJumpHostId, let jHost = hostStore.findById(jId) {
+                if let jKeyId = jHost.keyId, let jMeta = keyManager.findMeta(id: jKeyId), jMeta.requireBiometric {
+                    continue
+                }
+                let jKey = jHost.keyId.flatMap { keyManager.loadPrivateKey(id: $0) }
+                jumpHop = JumpHopConfig(target: jHost.target, password: nil, privateKey: jKey)
+            }
+            tab.reconnectAttempts += 1
+            tab.connectSsh(
+                target: target,
+                password: nil,
+                privateKey: privKey,
+                keyId: keyId,
+                jumpHop: jumpHop,
+                jumpHostId: tab.lastJumpHostId,
+                localForwards: tab.lastLocalForwards,
+                autoReconnect: true
+            )
         }
     }
 
@@ -85,6 +156,7 @@ struct TerminalTabView: View {
     let tabs: [TerminalTab]
     @ObservedObject var hostStore: HostStore
     @ObservedObject var keyManager: KeychainKeyManager
+    @ObservedObject var snippetStore: SnippetStore
     let profileNames: [String]
     @Binding var profileIndex: Int
     @Binding var fontSize: Double
@@ -105,6 +177,9 @@ struct TerminalTabView: View {
     @State private var showSshSheet: Bool = false
     @State private var showKeySheet: Bool = false
     @State private var showThemeSheet: Bool = false
+    @State private var showSnippetsSheet: Bool = false
+    @State private var showSftpSheet: Bool = false
+    @State private var showImportConfigSheet: Bool = false
     @State private var pendingPasswordTarget: SshTarget?
 
     @State private var showFindBar: Bool = false
@@ -155,6 +230,9 @@ struct TerminalTabView: View {
                     onTap: { keyboardFocused = true },
                     onMouseTap: { col1, row1, sgr in
                         sendMouseClick(col1: col1, row1: row1, sgr: sgr)
+                    },
+                    onAltScroll: { ticks, col1, row1 in
+                        sendAltScroll(ticks: ticks, col1: col1, row1: row1)
                     },
                     onFontSizeChanged: { next in
                         fontSize = Double(next)
@@ -291,11 +369,14 @@ struct TerminalTabView: View {
                 keyManager: keyManager,
                 lastTarget: lastTarget,
                 lastPort: lastPort,
-                onConnect: { target, pw, keyId in
-                    startSshFlow(target: target, password: pw, keyId: keyId)
+                onConnect: { params in
+                    startSshFlow(params: params)
                 },
                 onOpenKeyManager: {
                     showKeySheet = true
+                },
+                onImportConfig: {
+                    showImportConfigSheet = true
                 }
             )
         }
@@ -307,6 +388,19 @@ struct TerminalTabView: View {
                     tab.showToast("Copied public key (\(name))")
                 }
             )
+        }
+        .sheet(isPresented: $showImportConfigSheet) {
+            ImportSshConfigSheet(hostStore: hostStore) { count in
+                tab.showToast(count == 1 ? "Imported 1 host" : "Imported \(count) hosts")
+            }
+        }
+        .sheet(isPresented: $showSnippetsSheet) {
+            SnippetsSheet(snippetStore: snippetStore) { snippet in
+                runSnippet(snippet)
+            }
+        }
+        .sheet(isPresented: $showSftpSheet) {
+            SftpBrowserSheet(sshManager: tab.sshManager)
         }
         .sheet(isPresented: $showThemeSheet) {
             ThemePickerSheet(
@@ -350,13 +444,23 @@ struct TerminalTabView: View {
 
     // --- Top Bar ---
 
+    private var displayTitle: String {
+        if let label = tab.sshLabel {
+            if let remote = tab.remoteTitle, !remote.isEmpty, remote != "zsh" {
+                return remote
+            }
+            return label
+        }
+        return "segoro ~"
+    }
+
     private var topBar: some View {
         HStack(spacing: 6) {
             Circle()
                 .fill(tab.isSshConnected ? statusLive : statusIdle)
                 .frame(width: 7, height: 7)
 
-            Text(tab.sshLabel ?? "segoro ~")
+            Text(displayTitle)
                 .font(.system(size: 13, design: .monospaced))
                 .foregroundColor(textInk)
                 .lineLimit(1)
@@ -366,7 +470,16 @@ struct TerminalTabView: View {
 
             if !tab.isSshConnected && !tab.isConnecting, let last = tab.lastSshTarget {
                 Button("Retry") {
-                    startSshFlow(target: last, password: nil, keyId: tab.lastKeyId)
+                    startSshFlow(
+                        params: SshConnectParams(
+                            target: last,
+                            password: nil,
+                            keyId: tab.lastKeyId,
+                            jumpHostId: tab.lastJumpHostId,
+                            localForwards: tab.lastLocalForwards,
+                            autoReconnect: tab.lastAutoReconnect
+                        )
+                    )
                 }
                 .font(.system(size: 12))
                 .foregroundColor(accent)
@@ -414,11 +527,16 @@ struct TerminalTabView: View {
             .cornerRadius(4)
 
             Menu {
+                Button("Snippets") { showSnippetsSheet = true }
+                if tab.isSshConnected {
+                    Button("SFTP Files") { showSftpSheet = true }
+                }
                 Button("Find in scrollback") { showFindBar.toggle() }
                 Button("Theme: \(profileNames.indices.contains(profileIndex) ? profileNames[profileIndex] : "True Black")") {
                     showThemeSheet = true
                 }
                 Button("SSH Keys") { showKeySheet = true }
+                Button("Import ~/.ssh/config") { showImportConfigSheet = true }
                 Button("Copy visible text") {
                     UIPasteboard.general.string = tab.bridge.visibleText()
                     tab.showToast("Copied visible text")
@@ -521,7 +639,16 @@ struct TerminalTabView: View {
 
     private func tabChip(number: Int, item: TerminalTab) -> some View {
         let active = item.id == tab.id
-        let name = item.sshLabel ?? "sh"
+        let name: String
+        if let lbl = item.sshLabel {
+            if let remote = item.remoteTitle, !remote.isEmpty, remote != "zsh" {
+                name = String(remote.prefix(18))
+            } else {
+                name = lbl
+            }
+        } else {
+            name = "sh"
+        }
         return HStack(spacing: 0) {
             Button {
                 onSelectTab(item.id)
@@ -583,18 +710,58 @@ struct TerminalTabView: View {
 
     // --- Input & SSH Routing ---
 
-    private func startSshFlow(target: SshTarget, password: String?, keyId: String?) {
-        lastTarget = "\(target.user)@\(target.host)"
-        lastPort = target.port
-        if let keyId, let privKey = keyManager.loadPrivateKey(id: keyId) {
-            tab.connectSsh(target: target, password: nil, privateKey: privKey, keyId: keyId)
-            return
+    private func startSshFlow(params: SshConnectParams) {
+        lastTarget = "\(params.target.user)@\(params.target.host)"
+        lastPort = params.target.port
+
+        let keyMeta = params.keyId.flatMap { keyManager.findMeta(id: $0) }
+        let jumpHost = params.jumpHostId.flatMap { hostStore.findById($0) }
+        let jumpKeyMeta = jumpHost?.keyId.flatMap { keyManager.findMeta(id: $0) }
+        let needsBio = (keyMeta?.requireBiometric == true) || (jumpKeyMeta?.requireBiometric == true)
+
+        Task { @MainActor in
+            if needsBio {
+                let ok = await KeychainKeyManager.authenticateBiometric(reason: "Unlock SSH key for \(params.target.display)")
+                guard ok else {
+                    tab.bridge.feed("\r\n[ssh] Biometric authentication cancelled.\r\n")
+                    tab.writeLocalPrompt(freshLine: false)
+                    tab.syncView()
+                    return
+                }
+            }
+
+            let privKey = params.keyId.flatMap { keyManager.loadPrivateKey(id: $0) }
+            let jumpHop = jumpHost.map { jh in
+                JumpHopConfig(target: jh.target, password: nil, privateKey: jh.keyId.flatMap { keyManager.loadPrivateKey(id: $0) })
+            }
+
+            if privKey != nil || (params.password?.isEmpty == false) {
+                tab.connectSsh(
+                    target: params.target,
+                    password: params.password,
+                    privateKey: privKey,
+                    keyId: params.keyId,
+                    jumpHop: jumpHop,
+                    jumpHostId: params.jumpHostId,
+                    localForwards: params.localForwards,
+                    autoReconnect: params.autoReconnect
+                )
+                return
+            }
+            pendingPasswordTarget = params.target
         }
-        if let pw = password, !pw.isEmpty {
-            tab.connectSsh(target: target, password: pw, privateKey: nil, keyId: nil)
-            return
+    }
+
+    private func runSnippet(_ snippet: SavedSnippet) {
+        tab.resetScroll()
+        if tab.isSshConnected {
+            let suffix = snippet.sendEnter ? "\r" : ""
+            tab.sendRawToSsh(snippet.command + suffix)
+        } else {
+            tab.currentLine = snippet.command
+            redrawPromptLine()
+            if snippet.sendEnter { submitLocalLine() }
         }
-        pendingPasswordTarget = target
     }
 
     private func handleSshInputChange(_ newVal: String) {
@@ -622,6 +789,11 @@ struct TerminalTabView: View {
         sshInputBuffer = Self.sshSentinel
     }
 
+    private func arrowSeq(_ dir: Character) -> String {
+        let decckm = tab.frame?.appCursorKeys == true
+        return decckm ? "\u{1B}O\(dir)" : "\u{1B}[\(dir)"
+    }
+
     private func sendMouseClick(col1: Int, row1: Int, sgr: Bool) {
         guard tab.isSshConnected else { return }
         if sgr {
@@ -633,11 +805,25 @@ struct TerminalTabView: View {
         }
     }
 
+    private func sendAltScroll(ticks: Int, col1: Int, row1: Int) {
+        guard tab.isSshConnected, let f = tab.frame else { return }
+        let scrollUp = ticks > 0
+        let count = min(abs(ticks), 5)
+        for _ in 0..<count {
+            if f.mouseMode == 2 {
+                let btn = scrollUp ? 64 : 65
+                tab.sendRawToSsh("\u{1B}[<\(btn);\(col1);\(row1)M")
+            } else {
+                tab.sendRawToSsh(arrowSeq(scrollUp ? "A" : "B"))
+            }
+        }
+    }
+
     private func pasteClipboard() {
         guard let str = UIPasteboard.general.string, !str.isEmpty else { return }
         tab.resetScroll()
         if tab.isSshConnected {
-            tab.sendRawToSsh(str)
+            tab.sendRawToSsh(tab.formatPaste(str))
         } else {
             tab.currentLine.append(str.replacingOccurrences(of: "\n", with: " "))
             redrawPromptLine()
@@ -698,11 +884,20 @@ struct TerminalTabView: View {
                 clearScreen()
                 return
             } else if cmd == "help" {
-                tab.bridge.feed("Commands: ssh [-p port] user@host, clear, help. Tap SSH for saved hosts and Ed25519 keys.\r\n")
+                tab.bridge.feed("Commands: ssh [-p port] user@host, clear, help. Tap SSH for saved hosts, jump hosts, tunnels, and Ed25519 keys.\r\n")
             } else if let parsedSsh = SshTarget.parseCommand(cmd) {
                 switch parsedSsh {
                 case .success(let target):
-                    startSshFlow(target: target, password: nil, keyId: nil)
+                    startSshFlow(
+                        params: SshConnectParams(
+                            target: target,
+                            password: nil,
+                            keyId: nil,
+                            jumpHostId: nil,
+                            localForwards: [],
+                            autoReconnect: true
+                        )
+                    )
                     return
                 case .failure(let err):
                     tab.bridge.feed("\(err.localizedDescription)\r\n")
@@ -754,10 +949,10 @@ struct TerminalTabView: View {
             case "^C": tab.sendRawBytesToSsh([0x03])
             case "^D": tab.sendRawBytesToSsh([0x04])
             case "^L": tab.sendRawBytesToSsh([0x0C])
-            case "←": tab.sendRawToSsh("\u{1B}[D")
-            case "↓": tab.sendRawToSsh("\u{1B}[B")
-            case "↑": tab.sendRawToSsh("\u{1B}[A")
-            case "→": tab.sendRawToSsh("\u{1B}[C")
+            case "←": tab.sendRawToSsh(arrowSeq("D"))
+            case "↓": tab.sendRawToSsh(arrowSeq("B"))
+            case "↑": tab.sendRawToSsh(arrowSeq("A"))
+            case "→": tab.sendRawToSsh(arrowSeq("C"))
             default: tab.sendRawToSsh(label)
             }
             return
