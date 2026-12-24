@@ -18,6 +18,10 @@ void segoro_clear(SegoroHandle *handle);
 char *segoro_render_frame(SegoroHandle *handle, int scroll_back);
 char *segoro_visible_text(SegoroHandle *handle);
 char *segoro_autocomplete_json(SegoroHandle *handle, const char *line_utf8);
+char *segoro_take_clipboard(SegoroHandle *handle);
+char *segoro_search_scrollback_json(SegoroHandle *handle, const char *query_utf8);
+int segoro_set_profile(SegoroHandle *handle, int index);
+char *segoro_profile_names_json(void);
 void segoro_string_free(char *ptr);
 
 #ifdef __cplusplus

@@ -5,6 +5,7 @@ use std::panic::catch_unwind;
 use crate::ffi::frame::render_frame_string;
 use crate::mobile_bridge::MobileTerminalBridge;
 use crate::profiles::{MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS};
+use crate::terminal::MAX_SEARCH_MATCHES;
 
 const MAX_FFI_INPUT_BYTES: usize = 64 * 1024;
 
@@ -215,8 +216,109 @@ pub unsafe extern "C" fn segoro_visible_text(handle: *mut SegoroHandle) -> *mut 
     res.unwrap_or(std::ptr::null_mut())
 }
 
+/// Consume pending OSC 52 clipboard text if present, or return NULL. Free with `segoro_string_free`.
+///
 /// # Safety
-/// `ptr` must be null or a string returned by `segoro_autocomplete_json`, `segoro_render_frame`, or `segoro_visible_text`.
+/// `handle` must be a valid pointer from `segoro_create`.
+#[no_mangle]
+pub unsafe extern "C" fn segoro_take_clipboard(handle: *mut SegoroHandle) -> *mut c_char {
+    if handle.is_null() {
+        return std::ptr::null_mut();
+    }
+    let res = catch_unwind(|| {
+        let Some(text) = (*handle).bridge.take_clipboard() else {
+            return std::ptr::null_mut();
+        };
+        CString::new(text)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    });
+    res.unwrap_or(std::ptr::null_mut())
+}
+
+/// Search scrollback + live screen case-insensitively and return a JSON array of matches.
+/// Free with `segoro_string_free`.
+///
+/// # Safety
+/// `handle` must be valid and `query_utf8` must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn segoro_search_scrollback_json(
+    handle: *mut SegoroHandle,
+    query_utf8: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() || query_utf8.is_null() {
+        return std::ptr::null_mut();
+    }
+    let res = catch_unwind(|| {
+        let Ok(query) = CStr::from_ptr(query_utf8).to_str() else {
+            return std::ptr::null_mut();
+        };
+        let matches = (*handle)
+            .bridge
+            .emulator
+            .search_scrollback(query, MAX_SEARCH_MATCHES);
+        let mut json = String::with_capacity(matches.len() * 64 + 4);
+        json.push('[');
+        for (i, m) in matches.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!(
+                "{{\"abs_line\":{},\"scroll_back\":{},\"row\":{},\"col\":{},\"len\":{}}}",
+                m.abs_line, m.scroll_back, m.row, m.col, m.len
+            ));
+        }
+        json.push(']');
+        CString::new(json)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    });
+    res.unwrap_or(std::ptr::null_mut())
+}
+
+/// Switch the active color profile by index (0 = True Black, 1.. = built-in profiles).
+/// Returns 1 on success, 0 if index is out of range.
+///
+/// # Safety
+/// `handle` must be a valid pointer from `segoro_create`.
+#[no_mangle]
+pub unsafe extern "C" fn segoro_set_profile(handle: *mut SegoroHandle, index: c_int) -> c_int {
+    if handle.is_null() || index < 0 {
+        return 0;
+    }
+    let res = catch_unwind(|| {
+        if (*handle).bridge.set_profile(index as usize) {
+            1
+        } else {
+            0
+        }
+    });
+    res.unwrap_or(0)
+}
+
+/// Return a JSON array of available mobile color profile names. Free with `segoro_string_free`.
+#[no_mangle]
+pub extern "C" fn segoro_profile_names_json() -> *mut c_char {
+    let res = catch_unwind(|| {
+        let names = MobileTerminalBridge::profile_names();
+        let mut json = String::with_capacity(128);
+        json.push('[');
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&json_escape(name));
+        }
+        json.push(']');
+        CString::new(json)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    });
+    res.unwrap_or(std::ptr::null_mut())
+}
+
+/// # Safety
+/// `ptr` must be null or a string returned by `segoro_*` C-ABI functions.
 #[no_mangle]
 pub unsafe extern "C" fn segoro_string_free(ptr: *mut c_char) {
     if !ptr.is_null() {
@@ -240,9 +342,36 @@ mod ffi_tests {
             let frame_ptr = segoro_render_frame(h, 0);
             assert!(!frame_ptr.is_null());
             let frame_str = CStr::from_ptr(frame_ptr).to_str().unwrap();
-            assert!(frame_str.starts_with("60,20,5,0,1,0,0\n"));
+            assert!(frame_str.starts_with("60,20,5,0,1,0,0,0,000000\n"));
             assert!(frame_str.contains("hello"));
             segoro_string_free(frame_ptr);
+
+            // Profile switching + names
+            let names_ptr = segoro_profile_names_json();
+            assert!(!names_ptr.is_null());
+            let names_str = CStr::from_ptr(names_ptr).to_str().unwrap();
+            assert!(names_str.contains("True Black"));
+            assert!(names_str.contains("Homebrew"));
+            segoro_string_free(names_ptr);
+            assert_eq!(segoro_set_profile(h, 2), 1);
+
+            // OSC 52 clipboard
+            let osc = b"\x1b]52;c;c2Vnb3Jv\x07";
+            segoro_feed_bytes(h, osc.as_ptr(), osc.len());
+            let clip_ptr = segoro_take_clipboard(h);
+            assert!(!clip_ptr.is_null());
+            assert_eq!(CStr::from_ptr(clip_ptr).to_str().unwrap(), "segoro");
+            segoro_string_free(clip_ptr);
+            assert!(segoro_take_clipboard(h).is_null());
+
+            // Scrollback search
+            let q = CString::new("HEL").unwrap();
+            let search_ptr = segoro_search_scrollback_json(h, q.as_ptr());
+            assert!(!search_ptr.is_null());
+            let search_str = CStr::from_ptr(search_ptr).to_str().unwrap();
+            assert!(search_str.contains("\"col\":0"));
+            assert!(search_str.contains("\"len\":3"));
+            segoro_string_free(search_ptr);
 
             let input = CString::new("shh").unwrap();
             let json_ptr = segoro_autocomplete_json(h, input.as_ptr());

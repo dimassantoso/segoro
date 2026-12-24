@@ -1,24 +1,241 @@
+import Crypto
 import Foundation
+import UIKit
 
-/// One terminal tab: its own Rust emulator, input line and suggestions.
+/// One terminal tab: owns its Rust VT100 emulator, live Citadel SSH PTY session,
+/// local command buffer, search results, and OSC 52 clipboard state.
+@MainActor
 final class TerminalTab: ObservableObject, Identifiable {
-    static let cols = 48
-    static let rows = 24
+    private static let resetAfterSsh =
+        "\u{18}\u{1B}[?1049l\u{1B}7\u{1B}[r\u{1B}8\u{1B}[0m\u{1B}[?25h\u{1B}[?1l\u{1B}[?1000l\u{1B}[?1006l\u{1B}[?2004l\r\n\u{1B}[J"
 
     let id = UUID()
-    let bridge = SegoroCoreBridge(cols: TerminalTab.cols, rows: TerminalTab.rows)
-    @Published var screenText = ""
+    let bridge: SegoroCoreBridge
+    let sshManager = SshSessionManager()
+
+    @Published var frame: ParsedFrame?
     @Published var currentLine = ""
     @Published var historyIdx = -1
     @Published var suggestions: [AutocompleteItem] = []
     @Published var safetyWarning: SafetyWarning?
 
-    init() {
-        bridge.feed("segoro ~ $ ")
+    @Published var sshLabel: String?
+    @Published var isConnecting = false
+    @Published var lastSshTarget: SshTarget?
+    @Published var lastKeyId: String?
+
+    @Published var scrollBack: Int = 0
+    @Published var searchHits: [SearchHit] = []
+    @Published var activeSearchIndex: Int = -1
+
+    @Published var pendingHostKeyPrompt: HostKeyPrompt?
+    @Published var toastMessage: String?
+
+    private(set) var cols: Int
+    private(set) var rows: Int
+    private var renderScheduled = false
+
+    var isSshConnected: Bool { sshLabel != nil }
+
+    init(cols: Int = 52, rows: Int = 24, profileIndex: Int = 0) {
+        self.cols = cols
+        self.rows = rows
+        self.bridge = SegoroCoreBridge(cols: cols, rows: rows)
+        self.bridge.setProfile(index: profileIndex)
+        writeLocalPrompt(freshLine: false)
         syncView()
     }
 
+    func setProfile(index: Int) {
+        bridge.setProfile(index: index)
+        syncView()
+    }
+
+    func resize(cols newCols: Int, rows newRows: Int) {
+        guard newCols != cols || newRows != rows else { return }
+        cols = newCols
+        rows = newRows
+        bridge.resize(cols: newCols, rows: newRows)
+        Task {
+            await sshManager.resize(cols: newCols, rows: newRows)
+        }
+        syncView()
+    }
+
+    func writeLocalPrompt(freshLine: Bool) {
+        let prefix = freshLine ? "\r\n" : ""
+        bridge.feed("\(prefix)\u{1B}[38;2;142;142;142msegoro ~ $\u{1B}[0m ")
+    }
+
     func syncView() {
-        screenText = bridge.visibleText()
+        if let oscText = bridge.takeClipboard() {
+            UIPasteboard.general.string = oscText
+            showToast("Copied from remote (OSC 52)")
+        }
+        let encoded = bridge.renderFrame(scrollBack: scrollBack)
+        if let parsed = FrameParser.parse(encoded) {
+            if scrollBack > parsed.scrollbackLen {
+                scrollBack = parsed.scrollbackLen
+            }
+            frame = parsed
+        }
+    }
+
+    func scheduleSyncView() {
+        guard !renderScheduled else { return }
+        renderScheduled = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.renderScheduled = false
+            self.syncView()
+        }
+    }
+
+    func showToast(_ message: String) {
+        toastMessage = message
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            if self?.toastMessage == message {
+                self?.toastMessage = nil
+            }
+        }
+    }
+
+    func runSearch(query: String) {
+        guard !query.isEmpty else {
+            searchHits = []
+            activeSearchIndex = -1
+            return
+        }
+        let hits = bridge.searchScrollback(query: query)
+        searchHits = hits
+        activeSearchIndex = hits.isEmpty ? -1 : 0
+        if let first = hits.first {
+            scrollBack = first.scroll_back
+            syncView()
+        }
+    }
+
+    func stepSearch(delta: Int) {
+        guard !searchHits.isEmpty else { return }
+        let n = searchHits.count
+        activeSearchIndex = ((activeSearchIndex + delta) % n + n) % n
+        let hit = searchHits[activeSearchIndex]
+        scrollBack = hit.scroll_back
+        syncView()
+    }
+
+    func clearSearch() {
+        searchHits = []
+        activeSearchIndex = -1
+    }
+
+    func resetScroll() {
+        if scrollBack != 0 {
+            scrollBack = 0
+            syncView()
+        }
+    }
+
+    func connectSsh(
+        target: SshTarget,
+        password: String?,
+        privateKey: Curve25519.Signing.PrivateKey?,
+        keyId: String?
+    ) {
+        guard !isConnecting else { return }
+        lastSshTarget = target
+        lastKeyId = keyId
+        isConnecting = true
+        currentLine = ""
+        suggestions = []
+        safetyWarning = nil
+        resetScroll()
+        bridge.feed("\r\n[ssh] Connecting to \(target.display)...\r\n")
+        syncView()
+
+        let currentCols = cols
+        let currentRows = rows
+        Task { [weak self] in
+            guard let self else { return }
+            await self.sshManager.start(
+                target: target,
+                password: password,
+                privateKey: privateKey,
+                cols: currentCols,
+                rows: currentRows,
+                onConfirmHostKey: { [weak self] title, message in
+                    guard let self else { return false }
+                    return await self.confirmHostKey(title: title, message: message)
+                },
+                onBytes: { [weak self] bytes in
+                    guard let self else { return }
+                    self.bridge.feedBytes(bytes)
+                    Task { @MainActor [weak self] in
+                        self?.scheduleSyncView()
+                    }
+                },
+                onConnected: { [weak self] label in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.bridge.clear()
+                        self.isConnecting = false
+                        self.sshLabel = label
+                        self.scrollBack = 0
+                        self.syncView()
+                    }
+                },
+                onDisconnected: { [weak self] reason in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        let wasConnected = self.sshLabel != nil
+                        self.isConnecting = false
+                        self.sshLabel = nil
+                        if wasConnected {
+                            self.bridge.feed(Self.resetAfterSsh)
+                        }
+                        self.bridge.feed("\(reason)\r\n")
+                        self.writeLocalPrompt(freshLine: false)
+                        self.syncView()
+                    }
+                }
+            )
+        }
+    }
+
+    func disconnectSsh() {
+        Task {
+            await sshManager.disconnect()
+        }
+    }
+
+    func sendRawToSsh(_ text: String) {
+        guard isSshConnected, !text.isEmpty else { return }
+        let bytes = Array(text.utf8)
+        Task {
+            await sshManager.sendBytes(bytes)
+        }
+    }
+
+    func sendRawBytesToSsh(_ bytes: [UInt8]) {
+        guard isSshConnected, !bytes.isEmpty else { return }
+        Task {
+            await sshManager.sendBytes(bytes)
+        }
+    }
+
+    func close() {
+        Task {
+            await sshManager.disconnect(silent: true)
+        }
+    }
+
+    private func confirmHostKey(title: String, message: String) async -> Bool {
+        await withCheckedContinuation { continuation in
+            pendingHostKeyPrompt = HostKeyPrompt(title: title, message: message) { trusted in
+                self.pendingHostKeyPrompt = nil
+                continuation.resume(returning: trusted)
+            }
+        }
     }
 }

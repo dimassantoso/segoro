@@ -14,13 +14,23 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.text.Editable
+import android.text.InputType
+import android.text.TextUtils
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams
+import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import com.segoro.terminal.core.FrameParser
+import com.segoro.terminal.core.NativeBridge
+import com.segoro.terminal.core.SearchHit
+import com.segoro.terminal.session.HostStore
+import com.segoro.terminal.session.KeyStoreManager
 import com.segoro.terminal.session.SshTarget
 import com.segoro.terminal.session.TabEventCallback
 import com.segoro.terminal.session.TerminalSessionManager
@@ -42,31 +52,52 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         private const val PREFS_NAME = "segoro_prefs"
         private const val KEY_LAST_TARGET = "last_ssh_target"
         private const val KEY_LAST_PORT = "last_ssh_port"
+        private const val KEY_FONT_SIZE_SP = "font_size_sp"
+        private const val KEY_PROFILE_INDEX = "profile_index"
         private const val MAX_HISTORY = 100
 
         private const val RESET_AFTER_SSH =
-            "\u0018\u001B[?1049l\u001B7\u001B[r\u001B8\u001B[0m\u001B[?25h\u001B[?1l\u001B[?2004l\r\n\u001B[J"
+            "\u0018\u001B[?1049l\u001B7\u001B[r\u001B8\u001B[0m\u001B[?25h\u001B[?1l\u001B[?1000l\u001B[?1006l\u001B[?2004l\r\n\u001B[J"
+
+        private val PRIMARY_KEYS = listOf("ESC", "TAB", "CTRL", "^C", "←", "↓", "↑", "→", "...")
+        private val EXTENDED_KEYS = listOf("|", "~", "/", "-", "_", "ALT", "^D", "^L", "...")
     }
 
     private val tabs = ArrayList<TerminalTab>()
     @Volatile private lateinit var activeTab: TerminalTab
 
+    private lateinit var hostStore: HostStore
+    private lateinit var keyStore: KeyStoreManager
+    private var profileNames: List<String> = listOf("True Black")
+    private var activeProfileIndex: Int = 0
+
     private val sessionManager: TerminalSessionManager get() = activeTab.sessionManager
     private val localLine: StringBuilder get() = activeTab.localLine
     private val commandHistory = ArrayList<String>()
     private var ctrlArmed = false
+    private var altArmed = false
+    private var extendedKeyPage = false
     private val renderPending = AtomicBoolean(false)
+
+    private var searchHits: List<SearchHit> = emptyList()
+    private var searchIndex: Int = -1
 
     private lateinit var statusDot: View
     private lateinit var sessionTitle: TextView
+    private lateinit var reconnectBtn: TextView
     private lateinit var sshBtn: TextView
     private lateinit var terminalView: TerminalCanvasView
+    private lateinit var findBar: LinearLayout
+    private lateinit var findInput: EditText
+    private lateinit var findCountText: TextView
     private lateinit var safetyBar: TextView
     private lateinit var tabScroll: HorizontalScrollView
     private lateinit var tabRow: LinearLayout
     private lateinit var suggestScroll: HorizontalScrollView
     private lateinit var suggestRow: LinearLayout
-    private lateinit var ctrlKeyView: TextView
+    private lateinit var keyBar: LinearLayout
+    private var ctrlKeyView: TextView? = null
+    private var altKeyView: TextView? = null
 
     private fun dp(value: Int): Int = TerminalTheme.dp(this, value)
     private fun flatBox(fill: Int, radiusDp: Int, stroke: Int? = null): GradientDrawable =
@@ -74,6 +105,14 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        hostStore = HostStore(this)
+        keyStore = KeyStoreManager(this)
+        profileNames = FrameParser.parseProfileNames(NativeBridge.profileNamesJson())
+
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        activeProfileIndex = prefs.getInt(KEY_PROFILE_INDEX, 0).coerceIn(0, (profileNames.size - 1).coerceAtLeast(0))
+        val savedFontSizeSp = prefs.getFloat(KEY_FONT_SIZE_SP, 13f)
 
         window.statusBarColor = TerminalTheme.BG_CHROME
         window.navigationBarColor = TerminalTheme.BG_CHROME
@@ -89,7 +128,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(TerminalTheme.BG_CHROME)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
         }
 
         statusDot = View(this).apply {
@@ -108,8 +147,24 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             typeface = Typeface.MONOSPACE
             textSize = 13f
             isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
         }
         topBar.addView(sessionTitle, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+
+        reconnectBtn = TextView(this).apply {
+            text = "Retry"
+            visibility = View.GONE
+            setTextColor(TerminalTheme.ACCENT)
+            typeface = Typeface.SANS_SERIF
+            textSize = 12f
+            gravity = Gravity.CENTER
+            background = flatBox(TerminalTheme.BG_KEY, 4, TerminalTheme.ACCENT)
+            setPadding(dp(9), dp(6), dp(9), dp(6))
+            setOnClickListener { reconnectActiveTab() }
+        }
+        topBar.addView(reconnectBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            marginStart = dp(6)
+        })
 
         val newTabBtn = TextView(this).apply {
             text = "+"
@@ -119,12 +174,12 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             textSize = 12f
             gravity = Gravity.CENTER
             background = flatBox(TerminalTheme.BG_KEY, 4, TerminalTheme.LINE_CONTROL)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             setOnClickListener { openTab() }
         }
         topBar.addView(newTabBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-            marginStart = dp(8)
-            marginEnd = dp(8)
+            marginStart = dp(6)
+            marginEnd = dp(6)
         })
 
         val pasteBtn = TextView(this).apply {
@@ -134,11 +189,11 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             textSize = 12f
             gravity = Gravity.CENTER
             background = flatBox(TerminalTheme.BG_KEY, 4, TerminalTheme.LINE_CONTROL)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setPadding(dp(9), dp(6), dp(9), dp(6))
             setOnClickListener { pasteFromClipboard() }
         }
         topBar.addView(pasteBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-            marginEnd = dp(8)
+            marginEnd = dp(6)
         })
 
         sshBtn = TextView(this).apply {
@@ -148,7 +203,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             textSize = 12f
             gravity = Gravity.CENTER
             background = flatBox(TerminalTheme.BG_KEY, 4, TerminalTheme.LINE_CONTROL)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             setOnClickListener {
                 if (sessionManager.isSshConnected) {
                     sessionManager.disconnectSsh()
@@ -175,8 +230,14 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         }
         root.addView(tabScroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
+        // --- Collapsible Find Bar ---
+        findBar = buildFindBar()
+        root.addView(findBar, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
         // --- Full-Screen Terminal Canvas ---
-        terminalView = TerminalCanvasView(this, this)
+        terminalView = TerminalCanvasView(this, this).apply {
+            setFontSizeSp(savedFontSizeSp, notify = false)
+        }
         root.addView(terminalView, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
 
         // --- Conditional Safety Guard Strip ---
@@ -204,36 +265,15 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         }
         root.addView(suggestScroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-        // --- Single Compact Terminal Keybar ---
+        // --- Single Compact Terminal Keybar (2-page toggle) ---
         root.addView(View(this).apply { setBackgroundColor(TerminalTheme.LINE_HAIR) }, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(1)))
-        val keyBar = LinearLayout(this).apply {
+        keyBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(TerminalTheme.BG_CHROME)
             setPadding(dp(6), dp(5), dp(6), dp(5))
         }
-
-        val keys = listOf("ESC", "TAB", "CTRL", "^C", "←", "↓", "↑", "→")
-        for (i in keys.indices) {
-            val label = keys[i]
-            val btn = TextView(this).apply {
-                text = label
-                textSize = 12f
-                typeface = Typeface.MONOSPACE
-                setTextColor(TerminalTheme.TEXT_INK)
-                gravity = Gravity.CENTER
-                background = flatBox(TerminalTheme.BG_KEY, 4, TerminalTheme.LINE_HAIR)
-                setPadding(dp(2), dp(8), dp(2), dp(8))
-                setOnClickListener { handleKeyBarTap(label) }
-            }
-            if (label == "CTRL") {
-                ctrlKeyView = btn
-            }
-            val lp = LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
-                if (i > 0) marginStart = dp(4)
-            }
-            keyBar.addView(btn, lp)
-        }
+        rebuildKeyBar()
         root.addView(keyBar, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         setContentView(root)
@@ -241,10 +281,119 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         terminalView.post { terminalView.focusAndShowKeyboard() }
     }
 
+    // --- Find Bar ---
+
+    private fun buildFindBar(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setBackgroundColor(TerminalTheme.BG_CHROME)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+        }
+
+        findInput = EditText(this).apply {
+            hint = "Find in scrollback"
+            setHintTextColor(TerminalTheme.TEXT_META)
+            setTextColor(TerminalTheme.TEXT_INK)
+            typeface = Typeface.MONOSPACE
+            textSize = 12f
+            isSingleLine = true
+            background = flatBox(TerminalTheme.BG_KEY, 4, TerminalTheme.LINE_CONTROL)
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    runFindQuery(s?.toString().orEmpty())
+                }
+            })
+        }
+        bar.addView(findInput, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+
+        findCountText = TextView(this).apply {
+            text = "0/0"
+            setTextColor(TerminalTheme.TEXT_META)
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setPadding(dp(8), 0, dp(8), 0)
+        }
+        bar.addView(findCountText)
+
+        fun navBtn(label: String, action: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(TerminalTheme.TEXT_INK)
+            gravity = Gravity.CENTER
+            background = flatBox(TerminalTheme.BG_KEY, 4, TerminalTheme.LINE_CONTROL)
+            setPadding(dp(9), dp(5), dp(9), dp(5))
+            setOnClickListener { action() }
+        }
+
+        bar.addView(navBtn("Prev") { stepSearchMatch(1) }, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(4)
+        })
+        bar.addView(navBtn("Next") { stepSearchMatch(-1) }, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(4)
+        })
+        bar.addView(navBtn("×") { closeFindBar() })
+        return bar
+    }
+
+    private fun openFindBar() {
+        findBar.visibility = View.VISIBLE
+        findInput.requestFocus()
+        runFindQuery(findInput.text.toString())
+    }
+
+    private fun closeFindBar() {
+        findBar.visibility = View.GONE
+        searchHits = emptyList()
+        searchIndex = -1
+        terminalView.setSearchHighlights(emptyList(), -1)
+        terminalView.focusAndShowKeyboard()
+    }
+
+    private fun runFindQuery(query: String) {
+        if (query.isEmpty()) {
+            searchHits = emptyList()
+            searchIndex = -1
+            findCountText.text = "0/0"
+            terminalView.setSearchHighlights(emptyList(), -1)
+            return
+        }
+        val hits = FrameParser.parseSearchHits(activeTab.searchScrollbackJson(query))
+        searchHits = hits
+        searchIndex = if (hits.isNotEmpty()) 0 else -1
+        applyActiveSearchHit()
+    }
+
+    private fun stepSearchMatch(delta: Int) {
+        if (searchHits.isEmpty()) return
+        val n = searchHits.size
+        searchIndex = ((searchIndex + delta) % n + n) % n
+        applyActiveSearchHit()
+    }
+
+    private fun applyActiveSearchHit() {
+        if (searchHits.isEmpty() || searchIndex !in searchHits.indices) {
+            findCountText.text = "0/0"
+            terminalView.setSearchHighlights(emptyList(), -1)
+            return
+        }
+        findCountText.text = "${searchIndex + 1}/${searchHits.size}"
+        val hit = searchHits[searchIndex]
+        terminalView.setSearchHighlights(searchHits, searchIndex)
+        terminalView.scrollToBack(hit.scrollBack)
+    }
+
     // --- Tabs ---
 
     private fun openTab() {
         val tab = TerminalTab(filesDir, terminalView.currentCols(), terminalView.currentRows(), this)
+        tab.setProfile(activeProfileIndex)
         tabs.add(tab)
         writeLocalPrompt(freshLine = false, tab = tab)
         tab.sessionManager.startLocalShell()
@@ -254,7 +403,11 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
     private fun selectTab(tab: TerminalTab) {
         activeTab = tab
         setCtrlArmed(false)
+        setAltArmed(false)
         terminalView.resetScroll()
+        if (findBar.visibility == View.VISIBLE) {
+            runFindQuery(findInput.text.toString())
+        }
         refreshLocalSuggestions()
         refreshChrome()
         scheduleRender()
@@ -281,6 +434,9 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         sessionTitle.text = label ?: "segoro ~"
         sshBtn.text = if (label != null) "Disconnect" else "SSH"
         sshBtn.setTextColor(if (label != null) TerminalTheme.DANGER_INK else TerminalTheme.TEXT_INK)
+
+        val canReconnect = label == null && !activeTab.sessionManager.isSshActive && activeTab.lastSshTarget != null
+        reconnectBtn.visibility = if (canReconnect) View.VISIBLE else View.GONE
 
         tabRow.removeAllViews()
         tabScroll.visibility = if (tabs.size > 1) View.VISIBLE else View.GONE
@@ -337,7 +493,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         return chip
     }
 
-    // --- Emulator Rendering ---
+    // --- Emulator Rendering & OSC 52 ---
 
     private fun writeLocalPrompt(freshLine: Boolean, tab: TerminalTab = activeTab) {
         val prefix = if (freshLine) "\r\n" else ""
@@ -359,6 +515,10 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         if (!renderPending.compareAndSet(false, true)) return
         runOnUiThread {
             renderPending.set(false)
+            activeTab.takeClipboard()?.let { oscText ->
+                onCopyText(oscText)
+                Toast.makeText(this, "Copied from remote (OSC 52)", Toast.LENGTH_SHORT).show()
+            }
             val encoded = activeTab.renderFrame(terminalView.currentScrollBack())
             if (encoded.isNotEmpty()) {
                 terminalView.updateFrame(encoded)
@@ -366,17 +526,51 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         }
     }
 
-    // --- Keybar & Sticky CTRL ---
+    // --- Keybar & Sticky CTRL / ALT ---
+
+    private fun rebuildKeyBar() {
+        keyBar.removeAllViews()
+        ctrlKeyView = null
+        altKeyView = null
+        val keys = if (extendedKeyPage) EXTENDED_KEYS else PRIMARY_KEYS
+        for (i in keys.indices) {
+            val label = keys[i]
+            val isArmed = (label == "CTRL" && ctrlArmed) || (label == "ALT" && altArmed)
+            val btn = TextView(this).apply {
+                text = label
+                textSize = 12f
+                typeface = Typeface.MONOSPACE
+                setTextColor(if (isArmed) TerminalTheme.ACCENT else TerminalTheme.TEXT_INK)
+                gravity = Gravity.CENTER
+                background = flatBox(TerminalTheme.BG_KEY, 4, if (isArmed) TerminalTheme.ACCENT else TerminalTheme.LINE_HAIR)
+                setPadding(dp(2), dp(8), dp(2), dp(8))
+                setOnClickListener { handleKeyBarTap(label) }
+            }
+            if (label == "CTRL") ctrlKeyView = btn
+            if (label == "ALT") altKeyView = btn
+            val lp = LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                if (i > 0) marginStart = dp(4)
+            }
+            keyBar.addView(btn, lp)
+        }
+    }
 
     private fun setCtrlArmed(armed: Boolean) {
         ctrlArmed = armed
         runOnUiThread {
-            if (armed) {
-                ctrlKeyView.setTextColor(TerminalTheme.ACCENT)
-                ctrlKeyView.background = flatBox(TerminalTheme.BG_KEY, 4, TerminalTheme.ACCENT)
-            } else {
-                ctrlKeyView.setTextColor(TerminalTheme.TEXT_INK)
-                ctrlKeyView.background = flatBox(TerminalTheme.BG_KEY, 4, TerminalTheme.LINE_HAIR)
+            ctrlKeyView?.let { v ->
+                v.setTextColor(if (armed) TerminalTheme.ACCENT else TerminalTheme.TEXT_INK)
+                v.background = flatBox(TerminalTheme.BG_KEY, 4, if (armed) TerminalTheme.ACCENT else TerminalTheme.LINE_HAIR)
+            }
+        }
+    }
+
+    private fun setAltArmed(armed: Boolean) {
+        altArmed = armed
+        runOnUiThread {
+            altKeyView?.let { v ->
+                v.setTextColor(if (armed) TerminalTheme.ACCENT else TerminalTheme.TEXT_INK)
+                v.background = flatBox(TerminalTheme.BG_KEY, 4, if (armed) TerminalTheme.ACCENT else TerminalTheme.LINE_HAIR)
             }
         }
     }
@@ -387,11 +581,19 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             "ESC" -> onSpecialKey("\u001B")
             "TAB" -> onSpecialKey("\t")
             "CTRL" -> setCtrlArmed(!ctrlArmed)
+            "ALT" -> setAltArmed(!altArmed)
             "^C" -> onControlKey(0x03)
+            "^D" -> onControlKey(0x04)
+            "^L" -> onControlKey(0x0C)
             "←" -> onSpecialKey("\u001B[D")
             "↓" -> onSpecialKey("\u001B[B")
             "↑" -> onSpecialKey("\u001B[A")
             "→" -> onSpecialKey("\u001B[C")
+            "..." -> {
+                extendedKeyPage = !extendedKeyPage
+                rebuildKeyBar()
+            }
+            else -> onTextInput(label)
         }
     }
 
@@ -406,6 +608,12 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
                 onControlKey(ctrl)
                 return
             }
+        }
+        if (altArmed && text.isNotEmpty()) {
+            val ch = text[0]
+            setAltArmed(false)
+            onSpecialKey("\u001B$ch")
+            return
         }
 
         if (sessionManager.isSshConnected) {
@@ -540,16 +748,45 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         scheduleRender()
     }
 
+    override fun onFontSizeChanged(sp: Float) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putFloat(KEY_FONT_SIZE_SP, sp)
+            .apply()
+    }
+
     override fun onLongPressMenu() {
-        val items = arrayOf("Paste", "Copy visible text", "Larger text", "Smaller text", "Clear screen")
+        val currentTheme = profileNames.getOrElse(activeProfileIndex) { "True Black" }
+        val items = arrayOf(
+            "Paste",
+            "Copy visible text",
+            "Find in scrollback",
+            "Theme: $currentTheme",
+            "SSH Keys",
+            "Larger text",
+            "Smaller text",
+            "Clear screen"
+        )
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> pasteFromClipboard()
                     1 -> onCopyText(activeTab.visibleText())
-                    2 -> terminalView.adjustFontSize(1.5f)
-                    3 -> terminalView.adjustFontSize(-1.5f)
-                    4 -> {
+                    2 -> openFindBar()
+                    3 -> showThemePicker()
+                    4 -> SshDialogs.showKeyManagerDialog(
+                        activity = this,
+                        keyStore = keyStore,
+                        hostStore = hostStore,
+                        onCopyPublicKey = { pub, name ->
+                            onCopyText(pub)
+                            Toast.makeText(this, "Copied public key ($name)", Toast.LENGTH_SHORT).show()
+                        },
+                        onToast = { msg -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
+                    )
+                    5 -> terminalView.adjustFontSize(1.5f)
+                    6 -> terminalView.adjustFontSize(-1.5f)
+                    7 -> {
                         clearScreen()
                         if (!sessionManager.isSshConnected) {
                             writeLocalPrompt(freshLine = false)
@@ -557,6 +794,23 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
                     }
                 }
             }
+            .show()
+    }
+
+    private fun showThemePicker() {
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Terminal Theme")
+            .setSingleChoiceItems(profileNames.toTypedArray(), activeProfileIndex) { dialog, which ->
+                activeProfileIndex = which
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putInt(KEY_PROFILE_INDEX, which)
+                    .apply()
+                for (tab in tabs) tab.setProfile(which)
+                scheduleRender()
+                dialog.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
             .show()
     }
 
@@ -680,7 +934,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         }
     }
 
-    // --- SSH Quick Connect & Keep-Alive ---
+    // --- SSH Quick Connect, Saved Hosts, Reconnect & Keep-Alive ---
 
     private fun saveLastTarget(target: SshTarget) {
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -690,14 +944,36 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             .apply()
     }
 
-    private fun connectActiveTab(target: SshTarget, password: String? = null, privateKey: String? = null) {
-        sessionManager.connectSsh(target, initialPassword = password, privateKeyPem = privateKey)
+    private fun connectActiveTab(
+        target: SshTarget,
+        password: String? = null,
+        keyId: String? = null,
+        inlineKey: String? = null
+    ) {
+        activeTab.lastSshTarget = target
+        activeTab.lastKeyId = keyId
+        val decryptedKey = keyId?.let { keyStore.decryptKeyBytes(it) }
+        if (keyId != null && decryptedKey == null) {
+            feedEmulator("\r\n[ssh] Stored key could not be decrypted; falling back to password.\r\n")
+        }
+        sessionManager.connectSsh(
+            target = target,
+            initialPassword = password,
+            privateKeyPem = if (decryptedKey == null) inlineKey else null,
+            privateKeyBytes = decryptedKey
+        )
+        refreshChrome()
         updateKeepAlive()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
         }
+    }
+
+    private fun reconnectActiveTab() {
+        val target = activeTab.lastSshTarget ?: return
+        connectActiveTab(target = target, keyId = activeTab.lastKeyId)
     }
 
     private fun updateKeepAlive() {
@@ -709,16 +985,23 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         val lastTarget = prefs.getString(KEY_LAST_TARGET, "") ?: ""
         val lastPort = prefs.getInt(KEY_LAST_PORT, 22)
 
-        SshDialogs.showConnectDialog(
+        SshDialogs.showSshHubDialog(
             activity = this,
+            hostStore = hostStore,
+            keyStore = keyStore,
             lastTarget = lastTarget,
             lastPort = lastPort,
-            onConnect = { target, pw, key ->
+            onConnect = { target, pw, keyId, inlineKey ->
                 saveLastTarget(target)
                 localLine.setLength(0)
                 hideLocalSuggestions()
-                connectActiveTab(target, pw, key)
+                connectActiveTab(target, pw, keyId, inlineKey)
             },
+            onCopyPublicKey = { pub, name ->
+                onCopyText(pub)
+                Toast.makeText(this, "Copied public key ($name)", Toast.LENGTH_SHORT).show()
+            },
+            onToast = { msg -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() },
             onError = { msg ->
                 feedEmulator("\r\n[ssh] $msg\r\n")
                 writeLocalPrompt(freshLine = false)
@@ -768,6 +1051,10 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (findBar.visibility == View.VISIBLE) {
+            closeFindBar()
+            return
+        }
         moveTaskToBack(true)
     }
 

@@ -19,6 +19,10 @@ object NativeBridge {
     private external fun nativeRenderFrame(handle: Long, scrollBack: Int): String
     private external fun nativeVisibleText(handle: Long): String
     private external fun nativeAutocompleteJson(handle: Long, line: String): String
+    private external fun nativeTakeClipboard(handle: Long): String?
+    private external fun nativeSearchScrollbackJson(handle: Long, query: String): String?
+    private external fun nativeSetProfile(handle: Long, index: Int): Int
+    private external fun nativeProfileNamesJson(): String?
 
     fun create(cols: Int, rows: Int): Long = synchronized(lock) { nativeCreate(cols, rows) }
 
@@ -56,4 +60,21 @@ object NativeBridge {
         if (handle == 0L) return null
         return synchronized(lock) { nativeAutocompleteJson(handle, line) }
     }
+
+    fun takeClipboard(handle: Long): String? {
+        if (handle == 0L) return null
+        return synchronized(lock) { nativeTakeClipboard(handle) }
+    }
+
+    fun searchScrollbackJson(handle: Long, query: String): String? {
+        if (handle == 0L || query.isEmpty()) return null
+        return synchronized(lock) { nativeSearchScrollbackJson(handle, query) }
+    }
+
+    fun setProfile(handle: Long, index: Int): Boolean {
+        if (handle == 0L || index < 0) return false
+        return synchronized(lock) { nativeSetProfile(handle, index) == 1 }
+    }
+
+    fun profileNamesJson(): String? = synchronized(lock) { nativeProfileNamesJson() }
 }

@@ -2,12 +2,25 @@ name: SegoroTerminal
 options:
   bundleIdPrefix: com.segoro
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "17.0"
+packages:
+  Citadel:
+    url: https://github.com/orlandos-nl/Citadel.git
+    from: 0.12.1
+  swift-nio:
+    url: https://github.com/apple/swift-nio.git
+    from: 2.81.0
+  swift-nio-ssh:
+    url: https://github.com/Wellz26/swift-nio-ssh.git
+    minorVersion: 0.3.4
+  swift-crypto:
+    url: https://github.com/apple/swift-crypto.git
+    from: 3.12.3
 targets:
   SegoroTerminal:
     type: application
     platform: iOS
-    deploymentTarget: "16.0"
+    deploymentTarget: "17.0"
     sources:
       - path: Sources
       - path: Resources
@@ -15,6 +28,13 @@ targets:
       - framework: ../../build/ios/SegoroCore.xcframework
         embed: false
         link: true
+      - package: Citadel
+      - package: swift-nio
+        product: NIO
+      - package: swift-nio-ssh
+        product: NIOSSH
+      - package: swift-crypto
+        product: Crypto
     settings:
       base:
         PRODUCT_NAME: Segoro

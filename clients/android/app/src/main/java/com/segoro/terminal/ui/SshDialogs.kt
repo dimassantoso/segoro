@@ -3,29 +3,162 @@ package com.segoro.terminal.ui
 import android.app.Activity
 import android.app.AlertDialog
 import android.text.InputType
+import android.widget.ArrayAdapter
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Spinner
 import android.widget.TextView
+import com.segoro.terminal.session.HostStore
+import com.segoro.terminal.session.KeyStoreManager
+import com.segoro.terminal.session.SavedHost
 import com.segoro.terminal.session.SshTarget
 import com.segoro.terminal.session.TerminalSessionManager
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Dialog helpers for SSH quick-connect, TOFU host-key verification, and secret prompts.
+ * Dialog helpers for SSH saved hosts, encrypted key management, quick-connect,
+ * TOFU host-key verification, and secret prompts.
  */
 object SshDialogs {
-    fun showConnectDialog(
+
+    fun showSshHubDialog(
         activity: Activity,
+        hostStore: HostStore,
+        keyStore: KeyStoreManager,
         lastTarget: String,
         lastPort: Int,
-        onConnect: (target: SshTarget, password: String?, privateKey: String?) -> Unit,
+        onConnect: (target: SshTarget, password: String?, keyId: String?, inlineKey: String?) -> Unit,
+        onCopyPublicKey: (publicKey: String, keyName: String) -> Unit,
+        onToast: (message: String) -> Unit,
+        onError: (message: String) -> Unit
+    ) {
+        val hosts = hostStore.list()
+        if (hosts.isEmpty()) {
+            showConnectDialog(
+                activity = activity,
+                hostStore = hostStore,
+                keyStore = keyStore,
+                lastTarget = lastTarget,
+                lastPort = lastPort,
+                editingHost = null,
+                onConnect = onConnect,
+                onOpenKeys = {
+                    showKeyManagerDialog(activity, keyStore, hostStore, onCopyPublicKey, onToast)
+                },
+                onError = onError
+            )
+            return
+        }
+
+        val labels = hosts.map { h ->
+            val keyTag = if (h.keyId != null) " [key]" else ""
+            if (h.label == h.subtitle()) "${h.label}$keyTag" else "${h.label} (${h.subtitle()})$keyTag"
+        }.toTypedArray()
+
+        AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("SSH Hosts")
+            .setItems(labels) { _, which ->
+                val selected = hosts[which]
+                onConnect(selected.toTarget(), null, selected.keyId, null)
+            }
+            .setPositiveButton("New") { _, _ ->
+                showConnectDialog(
+                    activity = activity,
+                    hostStore = hostStore,
+                    keyStore = keyStore,
+                    lastTarget = lastTarget,
+                    lastPort = lastPort,
+                    editingHost = null,
+                    onConnect = onConnect,
+                    onOpenKeys = {
+                        showKeyManagerDialog(activity, keyStore, hostStore, onCopyPublicKey, onToast)
+                    },
+                    onError = onError
+                )
+            }
+            .setNeutralButton("SSH Keys") { _, _ ->
+                showKeyManagerDialog(activity, keyStore, hostStore, onCopyPublicKey, onToast)
+            }
+            .setNegativeButton("Manage") { _, _ ->
+                showManageHostsDialog(
+                    activity, hostStore, keyStore, hosts, lastTarget, lastPort,
+                    onConnect, onCopyPublicKey, onToast, onError
+                )
+            }
+            .show()
+    }
+
+    private fun showManageHostsDialog(
+        activity: Activity,
+        hostStore: HostStore,
+        keyStore: KeyStoreManager,
+        hosts: List<SavedHost>,
+        lastTarget: String,
+        lastPort: Int,
+        onConnect: (target: SshTarget, password: String?, keyId: String?, inlineKey: String?) -> Unit,
+        onCopyPublicKey: (publicKey: String, keyName: String) -> Unit,
+        onToast: (message: String) -> Unit,
+        onError: (message: String) -> Unit
+    ) {
+        val labels = hosts.map { "${it.label} (${it.subtitle()})" }.toTypedArray()
+        AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Manage Saved Hosts")
+            .setItems(labels) { _, which ->
+                val h = hosts[which]
+                val actions = arrayOf("Edit host", "Delete host")
+                AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle(h.label)
+                    .setItems(actions) { _, act ->
+                        when (act) {
+                            0 -> showConnectDialog(
+                                activity = activity,
+                                hostStore = hostStore,
+                                keyStore = keyStore,
+                                lastTarget = "${h.user}@${h.host}",
+                                lastPort = h.port,
+                                editingHost = h,
+                                onConnect = onConnect,
+                                onOpenKeys = {
+                                    showKeyManagerDialog(activity, keyStore, hostStore, onCopyPublicKey, onToast)
+                                },
+                                onError = onError
+                            )
+                            1 -> {
+                                hostStore.delete(h.id)
+                                onToast("Removed ${h.label}")
+                            }
+                        }
+                    }
+                    .show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    fun showConnectDialog(
+        activity: Activity,
+        hostStore: HostStore,
+        keyStore: KeyStoreManager,
+        lastTarget: String,
+        lastPort: Int,
+        editingHost: SavedHost? = null,
+        onConnect: (target: SshTarget, password: String?, keyId: String?, inlineKey: String?) -> Unit,
+        onOpenKeys: (() -> Unit)? = null,
         onError: (message: String) -> Unit
     ) {
         val wrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 12), TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 4))
+            setPadding(
+                TerminalTheme.dp(activity, 20),
+                TerminalTheme.dp(activity, 12),
+                TerminalTheme.dp(activity, 20),
+                TerminalTheme.dp(activity, 4)
+            )
         }
 
         fun fieldLabel(text: String): TextView = TextView(activity).apply {
@@ -37,23 +170,47 @@ object SshDialogs {
 
         val targetField = EditText(activity).apply {
             hint = "user@host"
-            setText(lastTarget)
+            setText(editingHost?.let { "${it.user}@${it.host}" } ?: lastTarget)
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         }
         val portField = EditText(activity).apply {
             hint = "22"
-            setText(lastPort.toString())
+            setText((editingHost?.port ?: lastPort).toString())
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_NUMBER
         }
+        val labelField = EditText(activity).apply {
+            hint = "Optional bookmark name"
+            setText(editingHost?.label ?: "")
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+        val saveCheck = CheckBox(activity).apply {
+            text = "Save host (password is never saved)"
+            isChecked = editingHost != null
+            setTextColor(TerminalTheme.TEXT_SECONDARY)
+            textSize = 12f
+        }
+
+        val storedKeys = keyStore.listKeys()
+        val keyNames = ArrayList<String>(storedKeys.size + 1).apply {
+            add("None (password or inline key)")
+            storedKeys.forEach { add(it.name) }
+        }
+        val keySpinner = Spinner(activity).apply {
+            adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_dropdown_item, keyNames)
+            val preIdx = editingHost?.keyId?.let { id -> storedKeys.indexOfFirst { it.id == id } } ?: -1
+            if (preIdx >= 0) setSelection(preIdx + 1)
+        }
+
         val passwordField = EditText(activity).apply {
             hint = "Leave blank to prompt or use key"
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
         val keyField = EditText(activity).apply {
-            hint = "Optional PEM / OpenSSH key"
+            hint = "Optional one-time PEM / OpenSSH key"
             minLines = 2
             maxLines = 4
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
@@ -63,15 +220,22 @@ object SshDialogs {
         wrap.addView(targetField)
         wrap.addView(fieldLabel("Port"))
         wrap.addView(portField)
+        wrap.addView(fieldLabel("Stored SSH Key"))
+        wrap.addView(keySpinner)
+        wrap.addView(fieldLabel("Bookmark Label"))
+        wrap.addView(labelField)
+        wrap.addView(saveCheck)
         wrap.addView(fieldLabel("Password"))
         wrap.addView(passwordField)
-        wrap.addView(fieldLabel("Private key (optional)"))
+        wrap.addView(fieldLabel("Inline private key (optional)"))
         wrap.addView(keyField)
 
-        AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("SSH Connect")
-            .setView(wrap)
-            .setPositiveButton("Connect") { _, _ ->
+        val scroll = ScrollView(activity).apply { addView(wrap) }
+
+        val builder = AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(if (editingHost != null) "Edit SSH Host" else "SSH Connect")
+            .setView(scroll)
+            .setPositiveButton(if (editingHost != null) "Save & Connect" else "Connect") { _, _ ->
                 val rawTarget = targetField.text.toString().trim()
                 val atIdx = rawTarget.lastIndexOf('@')
                 val port = portField.text.toString().trim().toIntOrNull() ?: 22
@@ -83,15 +247,166 @@ object SshDialogs {
                 val host = rawTarget.substring(atIdx + 1)
                 TerminalSessionManager.validateTarget(user, host, port)
                     .onSuccess { target ->
+                        val selectedKeyId = keySpinner.selectedItemPosition
+                            .takeIf { it > 0 && it - 1 < storedKeys.size }
+                            ?.let { storedKeys[it - 1].id }
+                        val bookmarkLabel = labelField.text.toString().trim()
+                        if (saveCheck.isChecked || bookmarkLabel.isNotEmpty() || editingHost != null) {
+                            hostStore.upsert(
+                                label = bookmarkLabel,
+                                user = target.user,
+                                host = target.host,
+                                port = target.port,
+                                keyId = selectedKeyId,
+                                existingId = editingHost?.id
+                            )
+                        }
                         val pw = passwordField.text.toString().takeIf { it.isNotEmpty() }
-                        val key = keyField.text.toString().takeIf { it.isNotBlank() }
-                        onConnect(target, pw, key)
+                        val inlineKey = keyField.text.toString().takeIf { it.isNotBlank() }
+                        passwordField.setText("")
+                        keyField.setText("")
+                        onConnect(target, pw, selectedKeyId, inlineKey)
                     }
                     .onFailure { err ->
                         onError(err.message ?: "Invalid SSH target")
                     }
             }
             .setNegativeButton("Cancel", null)
+
+        if (onOpenKeys != null) {
+            builder.setNeutralButton("SSH Keys") { _, _ -> onOpenKeys() }
+        }
+        builder.show()
+    }
+
+    fun showKeyManagerDialog(
+        activity: Activity,
+        keyStore: KeyStoreManager,
+        hostStore: HostStore,
+        onCopyPublicKey: (publicKey: String, keyName: String) -> Unit,
+        onToast: (message: String) -> Unit
+    ) {
+        val keys = keyStore.listKeys()
+        val items = if (keys.isEmpty()) {
+            arrayOf("No SSH keys stored yet")
+        } else {
+            keys.map { k ->
+                val fp = k.fingerprint.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+                "${k.name}$fp"
+            }.toTypedArray()
+        }
+
+        val builder = AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("SSH Keys (Keystore Encrypted)")
+            .setPositiveButton("Generate Ed25519") { _, _ ->
+                showGenerateKeyDialog(activity, keyStore, onCopyPublicKey, onToast)
+            }
+            .setNeutralButton("Import PEM") { _, _ ->
+                showImportKeyDialog(activity, keyStore, onToast)
+            }
+            .setNegativeButton("Close", null)
+
+        if (keys.isEmpty()) {
+            builder.setMessage("Generate an Ed25519 key or import an existing PEM / OpenSSH key. Private keys are encrypted with Android Keystore AES-256-GCM.")
+        } else {
+            builder.setItems(items) { _, which ->
+                val key = keys[which]
+                val actions = if (key.publicKeyOpenSsh.isNotBlank()) {
+                    arrayOf("Copy public key", "Delete key")
+                } else {
+                    arrayOf("Delete key")
+                }
+                AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle(key.name)
+                    .setItems(actions) { _, act ->
+                        if (key.publicKeyOpenSsh.isNotBlank() && act == 0) {
+                            onCopyPublicKey(key.publicKeyOpenSsh, key.name)
+                        } else {
+                            keyStore.deleteKey(key.id)
+                            hostStore.clearKeyReferences(key.id)
+                            onToast("Deleted key ${key.name}")
+                        }
+                    }
+                    .show()
+            }
+        }
+        builder.show()
+    }
+
+    private fun showGenerateKeyDialog(
+        activity: Activity,
+        keyStore: KeyStoreManager,
+        onCopyPublicKey: (publicKey: String, keyName: String) -> Unit,
+        onToast: (message: String) -> Unit
+    ) {
+        val nameField = EditText(activity).apply {
+            hint = "segoro-phone"
+            setText("segoro-ed25519")
+            isSingleLine = true
+        }
+        val wrap = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 10), TerminalTheme.dp(activity, 20), 0)
+            addView(nameField)
+        }
+        AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Generate Ed25519 Key")
+            .setMessage("Key name:")
+            .setView(wrap)
+            .setPositiveButton("Generate") { _, _ ->
+                val name = nameField.text.toString().trim()
+                keyStore.generateEd25519(name)
+                    .onSuccess { meta ->
+                        onCopyPublicKey(meta.publicKeyOpenSsh, meta.name)
+                    }
+                    .onFailure { err ->
+                        onToast("Key generation failed: ${err.message}")
+                    }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showImportKeyDialog(
+        activity: Activity,
+        keyStore: KeyStoreManager,
+        onToast: (message: String) -> Unit
+    ) {
+        val wrap = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 10), TerminalTheme.dp(activity, 20), 0)
+        }
+        val nameField = EditText(activity).apply {
+            hint = "Key name"
+            isSingleLine = true
+        }
+        val pemField = EditText(activity).apply {
+            hint = "Paste PEM or OpenSSH private key"
+            minLines = 4
+            maxLines = 8
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+        wrap.addView(nameField)
+        wrap.addView(pemField)
+
+        AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Import SSH Private Key")
+            .setView(wrap)
+            .setPositiveButton("Import") { _, _ ->
+                val name = nameField.text.toString().trim()
+                val rawBytes = pemField.text.toString().trim().toByteArray(StandardCharsets.UTF_8)
+                pemField.setText("")
+                keyStore.importPrivateKey(name, rawBytes)
+                    .onSuccess { meta ->
+                        onToast("Imported key ${meta.name}")
+                    }
+                    .onFailure { err ->
+                        onToast(err.message ?: "Import failed")
+                    }
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                pemField.setText("")
+            }
             .show()
     }
 

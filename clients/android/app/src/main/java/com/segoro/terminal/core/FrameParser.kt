@@ -1,12 +1,21 @@
 package com.segoro.terminal.core
 
 import android.graphics.Color
+import org.json.JSONArray
 
 data class RenderRun(
     val text: String,
     val fg: Int,
     val bg: Int,
     val flags: Int
+)
+
+data class SearchHit(
+    val absLine: Int,
+    val scrollBack: Int,
+    val row: Int,
+    val col: Int,
+    val len: Int
 )
 
 class ParsedFrame(
@@ -17,6 +26,8 @@ class ParsedFrame(
     val cursorVisible: Boolean,
     val scrollbackLen: Int,
     val altScreen: Boolean,
+    val mouseMode: Int,
+    val defaultBg: Int,
     val lines: List<List<RenderRun>>
 ) {
     val rowTexts: List<String> = lines.map { runs -> runs.joinToString("") { it.text } }
@@ -43,6 +54,10 @@ object FrameParser {
         val cursorVisible = headerParts[4] == "1"
         val scrollbackLen = headerParts[5].toIntOrNull() ?: 0
         val altScreen = headerParts[6] == "1"
+        val mouseMode = headerParts.getOrNull(7)?.toIntOrNull() ?: 0
+        val defaultBg = headerParts.getOrNull(8)?.takeIf { it.length == 6 }
+            ?.let { parseHexRgb(it, 0, DEFAULT_BG) }
+            ?: DEFAULT_BG
 
         val lines = ArrayList<List<RenderRun>>(rows)
         var pos = firstNl + 1
@@ -55,16 +70,49 @@ object FrameParser {
             val nl = encoded.indexOf('\n', pos).let { if (it < 0) len else it }
             val lineStr = encoded.substring(pos, nl)
             pos = nl + 1
-            lines.add(parseRuns(lineStr))
+            lines.add(parseRuns(lineStr, defaultBg))
         }
-        return ParsedFrame(cols, rows, cursorCol, cursorRow, cursorVisible, scrollbackLen, altScreen, lines)
+        return ParsedFrame(
+            cols, rows, cursorCol, cursorRow, cursorVisible,
+            scrollbackLen, altScreen, mouseMode, defaultBg, lines
+        )
     }
 
-    private fun parseRuns(line: String): List<RenderRun> {
+    fun parseSearchHits(json: String?): List<SearchHit> {
+        if (json.isNullOrEmpty()) return emptyList()
+        val arr = runCatching { JSONArray(json) }.getOrNull() ?: return emptyList()
+        val out = ArrayList<SearchHit>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            out.add(
+                SearchHit(
+                    absLine = obj.optInt("abs_line", 0),
+                    scrollBack = obj.optInt("scroll_back", 0),
+                    row = obj.optInt("row", 0),
+                    col = obj.optInt("col", 0),
+                    len = obj.optInt("len", 0)
+                )
+            )
+        }
+        return out
+    }
+
+    fun parseProfileNames(json: String?): List<String> {
+        if (json.isNullOrEmpty()) return listOf("True Black")
+        val arr = runCatching { JSONArray(json) }.getOrNull() ?: return listOf("True Black")
+        val out = ArrayList<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val name = arr.optString(i)
+            if (name.isNotEmpty()) out.add(name)
+        }
+        return if (out.isEmpty()) listOf("True Black") else out
+    }
+
+    private fun parseRuns(line: String, defaultBg: Int): List<RenderRun> {
         if (line.isEmpty()) return emptyList()
         val runs = ArrayList<RenderRun>(4)
         var fg = DEFAULT_FG
-        var bg = DEFAULT_BG
+        var bg = defaultBg
         var flags = 0
         var i = 0
         val n = line.length

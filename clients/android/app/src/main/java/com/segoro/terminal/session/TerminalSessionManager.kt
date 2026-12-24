@@ -261,9 +261,11 @@ class TerminalSessionManager(
         target: SshTarget,
         initialPassword: String? = null,
         privateKeyPem: String? = null,
+        privateKeyBytes: ByteArray? = null,
         keyPassphrase: String? = null
     ) {
         if (connecting) {
+            privateKeyBytes?.fill(0)
             listener.onTerminalBytes("\r\n[ssh] Connection already in progress.\r\n", isSshStream = false)
             return
         }
@@ -276,7 +278,8 @@ class TerminalSessionManager(
             var channel: ChannelShell? = null
             var established = false
             var endReason = "Disconnected from ${target.display()}."
-            val keyBytes = privateKeyPem?.trim()?.takeIf { it.isNotEmpty() }?.toByteArray(StandardCharsets.UTF_8)
+            val keyBytes = privateKeyBytes
+                ?: privateKeyPem?.trim()?.takeIf { it.isNotEmpty() }?.toByteArray(StandardCharsets.UTF_8)
             val passBytes = keyPassphrase?.takeIf { it.isNotEmpty() }?.toByteArray(StandardCharsets.UTF_8)
             val initPwBytes = initialPassword?.takeIf { it.isNotEmpty() }?.toByteArray(StandardCharsets.UTF_8)
 
