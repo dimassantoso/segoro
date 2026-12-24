@@ -50,7 +50,8 @@ class TerminalSessionManager(
         private const val CONNECT_TIMEOUT_MS = 15_000
         private const val KEEPALIVE_INTERVAL_MS = 15_000
         private const val KEEPALIVE_MAX_COUNT = 12 // tolerate ~3 min without network
-        private const val LOCAL_DONE_MARKER = "\u001B]9;SEGORO_DONE\u0007"
+        // Printed after each local command, followed by the working directory and BEL.
+        private const val LOCAL_DONE_MARKER = "\u001B]9;SEGORO_DONE;"
         private val VALID_HOST_REGEX = Regex("""^[A-Za-z0-9._:\-\[\]]{1,253}$""")
         private val VALID_USER_REGEX = Regex("""^[A-Za-z0-9._\-]{1,64}$""")
 
@@ -141,6 +142,15 @@ class TerminalSessionManager(
     @Volatile private var localProcess: Process? = null
     @Volatile private var localIn: OutputStream? = null
 
+    val homeDir: File get() = appFilesDir
+
+    /** Working directory of the local shell after its last command. */
+    @Volatile var localDir: File = appFilesDir
+
+    /** Program the local shell is running now, or null at the prompt. */
+    @Volatile var runningCommand: String? = null
+        private set
+
     @Volatile private var sshJumpSession: Session? = null
     @Volatile private var sshSession: Session? = null
     @Volatile private var sshChannel: ChannelShell? = null
@@ -160,11 +170,12 @@ class TerminalSessionManager(
 
     fun startLocalShell() {
         stopLocalShell()
+        runningCommand = null
         if (closed) return
         ioExecutor.execute {
             try {
                 val pb = ProcessBuilder("/system/bin/sh")
-                pb.directory(appFilesDir)
+                pb.directory(localDir.takeIf { it.isDirectory && it.canExecute() } ?: appFilesDir)
                 pb.redirectErrorStream(true)
                 val env = pb.environment()
                 env["HOME"] = appFilesDir.absolutePath
@@ -188,8 +199,13 @@ class TerminalSessionManager(
                         pending.append(String(buf, 0, n, StandardCharsets.UTF_8))
                         var markerIdx = pending.indexOf(LOCAL_DONE_MARKER)
                         while (markerIdx >= 0) {
+                            val dirStart = markerIdx + LOCAL_DONE_MARKER.length
+                            val markerEnd = pending.indexOf("\u0007", dirStart)
+                            if (markerEnd < 0) break // The rest of the marker is still on its way
                             val before = pending.substring(0, markerIdx)
-                            pending.delete(0, markerIdx + LOCAL_DONE_MARKER.length)
+                            localDir = File(pending.substring(dirStart, markerEnd))
+                            runningCommand = null
+                            pending.delete(0, markerEnd + 1)
                             if (before.isNotEmpty()) {
                                 val crlf = before.replace("\r\n", "\n").replace("\n", "\r\n")
                                 listener.onTerminalBytes(crlf, isSshStream = false)
@@ -197,6 +213,7 @@ class TerminalSessionManager(
                             listener.onLocalCommandFinished()
                             markerIdx = pending.indexOf(LOCAL_DONE_MARKER)
                         }
+                        if (markerIdx >= 0) continue
                         // Flush safe prefix that cannot be part of a split marker
                         val safeLen = (pending.length - LOCAL_DONE_MARKER.length).coerceAtLeast(0)
                         if (safeLen > 0) {
@@ -212,6 +229,10 @@ class TerminalSessionManager(
                         }
                     }
                 }
+                if (localProcess === proc) { // The user typed `exit`
+                    runningCommand = null
+                    listener.onLocalCommandFinished()
+                }
             } catch (_: Exception) {
                 // Restarted or shut down
             }
@@ -222,11 +243,12 @@ class TerminalSessionManager(
         if (localProcess == null || localProcess?.isAlive != true) {
             startLocalShell()
         }
+        runningCommand = TabNames.command(command)
         ioExecutor.execute {
             try {
                 val out = localIn ?: return@execute
                 // Send user command followed by a sentinel line so the UI knows exactly when it finishes
-                val payload = "$command\nprintf '\\033]9;SEGORO_DONE\\007'\n"
+                val payload = "$command\nprintf '\\033]9;SEGORO_DONE;%s\\007' \"\$PWD\"\n"
                 out.write(payload.toByteArray(StandardCharsets.UTF_8))
                 out.flush()
             } catch (e: Exception) {

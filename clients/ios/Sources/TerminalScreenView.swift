@@ -40,6 +40,7 @@ struct TerminalScreenView: View {
                     onNewTab: openTab,
                     onSelectTab: { activeID = $0 },
                     onCloseTab: closeTab,
+                    onDuplicateTab: duplicateTab,
                     onApplyProfile: applyProfile
                 )
             } else {
@@ -122,11 +123,39 @@ struct TerminalScreenView: View {
     }
 
     private func openTab() {
+        openTab(after: nil, connect: nil)
+    }
+
+    private func openTab(after source: TerminalTab?, connect: SshConnectParams?) {
         let cols = tabs.first?.cols ?? 52
         let rows = tabs.first?.rows ?? 24
         let tab = TerminalTab(cols: cols, rows: rows, profileIndex: profileIndex)
-        tabs.append(tab)
+        tab.pendingConnect = connect
+        let index = tabs.firstIndex { $0.id == source?.id }.map { $0 + 1 } ?? tabs.count
+        tabs.insert(tab, at: index)
         activeID = tab.id
+    }
+
+    /// Opens the same host in a new tab next to `source`.
+    private func duplicateTab(_ source: TerminalTab) {
+        guard let target = source.lastSshTarget else {
+            openTab(after: source, connect: nil)
+            return
+        }
+        // A local port can only be bound once, so a live source tab keeps its forwards.
+        let keepsForwards = (source.isSshConnected || source.isConnecting) && !source.lastLocalForwards.isEmpty
+        openTab(after: source, connect: SshConnectParams(
+            target: target,
+            password: nil,
+            keyId: source.lastKeyId,
+            jumpHostId: source.lastJumpHostId,
+            localForwards: keepsForwards ? [] : source.lastLocalForwards,
+            autoReconnect: source.lastAutoReconnect
+        ))
+        if keepsForwards, let copy = tabs.first(where: { $0.id == activeID }) {
+            copy.bridge.feed("\r\n[ssh] Port forwards stay with the original tab.\r\n")
+            copy.syncView()
+        }
     }
 
     private func closeTab(_ id: UUID) {
@@ -167,6 +196,7 @@ struct TerminalTabView: View {
     let onNewTab: () -> Void
     let onSelectTab: (UUID) -> Void
     let onCloseTab: (UUID) -> Void
+    let onDuplicateTab: (TerminalTab) -> Void
     let onApplyProfile: (Int) -> Void
 
     @State private var ctrlArmed: Bool = false
@@ -180,7 +210,9 @@ struct TerminalTabView: View {
     @State private var showSnippetsSheet: Bool = false
     @State private var showSftpSheet: Bool = false
     @State private var showImportConfigSheet: Bool = false
-    @State private var pendingPasswordTarget: SshTarget?
+    @State private var pendingPasswordParams: SshConnectParams?
+    @State private var renamingTab: TerminalTab?
+    @State private var renameText: String = ""
 
     @State private var showFindBar: Bool = false
     @State private var findQuery: String = ""
@@ -356,6 +388,10 @@ struct TerminalTabView: View {
             altArmed = false
             sshInputBuffer = Self.sshSentinel
             keyboardFocused = true
+            if let params = tab.pendingConnect {
+                tab.pendingConnect = nil
+                startSshFlow(params: params)
+            }
         }
         .onChange(of: tab.sshLabel) { _, newVal in
             sshInputBuffer = Self.sshSentinel
@@ -410,20 +446,29 @@ struct TerminalTabView: View {
             )
         }
         .sheet(item: Binding(
-            get: { pendingPasswordTarget.map { IdentifiableTarget(target: $0) } },
-            set: { if $0 == nil { pendingPasswordTarget = nil } }
+            get: { pendingPasswordParams.map { IdentifiableTarget(target: $0.target) } },
+            set: { if $0 == nil { pendingPasswordParams = nil } }
         )) { wrapped in
             PasswordPromptSheet(
                 target: wrapped.target,
                 onSubmit: { pw in
-                    pendingPasswordTarget = nil
-                    tab.connectSsh(target: wrapped.target, password: pw, privateKey: nil, keyId: nil)
+                    guard let params = pendingPasswordParams else { return }
+                    pendingPasswordParams = nil
+                    startSshFlow(params: SshConnectParams(
+                        target: params.target,
+                        password: pw,
+                        keyId: params.keyId,
+                        jumpHostId: params.jumpHostId,
+                        localForwards: params.localForwards,
+                        autoReconnect: params.autoReconnect
+                    ))
                 },
                 onCancel: {
-                    pendingPasswordTarget = nil
+                    pendingPasswordParams = nil
                 }
             )
         }
+        .modifier(RenameTabAlert(tab: $renamingTab, text: $renameText) { keyboardFocused = true })
         .alert(
             tab.pendingHostKeyPrompt?.title ?? "Verify SSH Host Key",
             isPresented: Binding(
@@ -445,6 +490,7 @@ struct TerminalTabView: View {
     // --- Top Bar ---
 
     private var displayTitle: String {
+        if let custom = tab.customName { return custom }
         if let label = tab.sshLabel {
             if let remote = tab.remoteTitle, !remote.isEmpty, remote != "zsh" {
                 return remote
@@ -465,6 +511,7 @@ struct TerminalTabView: View {
                 .foregroundColor(textInk)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .contextMenu { tabMenu(for: tab) }
 
             Spacer(minLength: 4)
 
@@ -527,7 +574,11 @@ struct TerminalTabView: View {
             .cornerRadius(4)
 
             Menu {
-                Button("Snippets") { showSnippetsSheet = true }
+                Group {
+                    Button("Rename tab") { beginRename(tab) }
+                    Button("Duplicate tab") { onDuplicateTab(tab) }
+                    Button("Snippets") { showSnippetsSheet = true }
+                }
                 if tab.isSshConnected {
                     Button("SFTP Files") { showSftpSheet = true }
                 }
@@ -623,7 +674,14 @@ struct TerminalTabView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(Array(tabs.enumerated()), id: \.element.id) { index, item in
-                        tabChip(number: index + 1, item: item)
+                        TabChip(
+                            item: item,
+                            number: index + 1,
+                            active: item.id == tab.id,
+                            onSelect: { onSelectTab(item.id) },
+                            onClose: { onCloseTab(item.id) }
+                        )
+                        .contextMenu { tabMenu(for: item) }
                     }
                 }
                 .padding(.horizontal, 8)
@@ -637,46 +695,18 @@ struct TerminalTabView: View {
         .background(bgChrome)
     }
 
-    private func tabChip(number: Int, item: TerminalTab) -> some View {
-        let active = item.id == tab.id
-        let name: String
-        if let lbl = item.sshLabel {
-            if let remote = item.remoteTitle, !remote.isEmpty, remote != "zsh" {
-                name = String(remote.prefix(18))
-            } else {
-                name = lbl
-            }
-        } else {
-            name = "sh"
+    @ViewBuilder
+    private func tabMenu(for item: TerminalTab) -> some View {
+        Button("Rename tab") { beginRename(item) }
+        Button("Duplicate tab") { onDuplicateTab(item) }
+        if tabs.count > 1 {
+            Button("Close tab", role: .destructive) { onCloseTab(item.id) }
         }
-        return HStack(spacing: 0) {
-            Button {
-                onSelectTab(item.id)
-            } label: {
-                Text("\(number) \(name)")
-                    .foregroundColor(item.sshLabel != nil ? statusLive : (active ? textInk : textSecondary))
-                    .padding(.leading, 12)
-                    .padding(.trailing, active ? 4 : 12)
-                    .padding(.vertical, 7)
-            }
-            .accessibilityLabel("Tab \(number), \(name)")
-            .accessibilityAddTraits(active ? .isSelected : [])
-            if active {
-                Button {
-                    onCloseTab(item.id)
-                } label: {
-                    Text("×")
-                        .foregroundColor(textSecondary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                }
-                .accessibilityLabel("Close tab \(number)")
-            }
-        }
-        .font(.system(size: 12, design: .monospaced))
-        .background(bgKey)
-        .overlay(RoundedRectangle(cornerRadius: 4).stroke(active ? accent : lineHair, lineWidth: 1))
-        .cornerRadius(4)
+    }
+
+    private func beginRename(_ item: TerminalTab) {
+        renameText = item.customName ?? ""
+        renamingTab = item
     }
 
     // --- Single Compact Keybar (2-page toggle) ---
@@ -713,6 +743,7 @@ struct TerminalTabView: View {
     private func startSshFlow(params: SshConnectParams) {
         lastTarget = "\(params.target.user)@\(params.target.host)"
         lastPort = params.target.port
+        tab.savedHostLabel = hostStore.hosts.first { $0.target == params.target }?.label
 
         let keyMeta = params.keyId.flatMap { keyManager.findMeta(id: $0) }
         let jumpHost = params.jumpHostId.flatMap { hostStore.findById($0) }
@@ -748,7 +779,7 @@ struct TerminalTabView: View {
                 )
                 return
             }
-            pendingPasswordTarget = params.target
+            pendingPasswordParams = params
         }
     }
 
@@ -1002,6 +1033,76 @@ struct TerminalTabView: View {
             tab.currentLine = ""
         }
         redrawPromptLine()
+    }
+}
+
+private struct RenameTabAlert: ViewModifier {
+    @Binding var tab: TerminalTab?
+    @Binding var text: String
+    let onDone: () -> Void
+
+    func body(content: Content) -> some View {
+        content.alert(
+            "Rename tab",
+            isPresented: Binding(
+                get: { tab != nil },
+                set: { if !$0 { tab = nil } }
+            ),
+            presenting: tab
+        ) { item in
+            TextField(item.autoName, text: $text)
+                .autocorrectionDisabled(true)
+            Button("Rename") {
+                item.customName = TabNames.custom(text)
+                onDone()
+            }
+            Button("Cancel", role: .cancel, action: onDone)
+        } message: { _ in
+            Text("Leave empty for an automatic name.")
+        }
+    }
+}
+
+/// One tab in the strip. It watches its own tab, so names stay current in the background.
+private struct TabChip: View {
+    @ObservedObject var item: TerminalTab
+    let number: Int
+    let active: Bool
+    let onSelect: () -> Void
+    let onClose: () -> Void
+
+    private let bgKey = Color(red: 28/255, green: 28/255, blue: 28/255)
+    private let lineHair = Color(red: 34/255, green: 34/255, blue: 34/255)
+    private let textInk = Color(red: 242/255, green: 242/255, blue: 242/255)
+    private let textSecondary = Color(red: 180/255, green: 180/255, blue: 180/255)
+    private let accent = Color(red: 88/255, green: 166/255, blue: 255/255)
+    private let statusLive = Color(red: 63/255, green: 192/255, blue: 122/255)
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button(action: onSelect) {
+                Text("\(number) \(TabNames.chip(item.name))")
+                    .foregroundColor(item.isSshConnected ? statusLive : (active ? textInk : textSecondary))
+                    .padding(.leading, 12)
+                    .padding(.trailing, active ? 4 : 12)
+                    .padding(.vertical, 7)
+            }
+            .accessibilityLabel("Tab \(number), \(item.name)")
+            .accessibilityAddTraits(active ? .isSelected : [])
+            if active {
+                Button(action: onClose) {
+                    Text("×")
+                        .foregroundColor(textSecondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                }
+                .accessibilityLabel("Close tab \(number)")
+            }
+        }
+        .font(.system(size: 12, design: .monospaced))
+        .background(bgKey)
+        .overlay(RoundedRectangle(cornerRadius: 4).stroke(active ? accent : lineHair, lineWidth: 1))
+        .cornerRadius(4)
     }
 }
 

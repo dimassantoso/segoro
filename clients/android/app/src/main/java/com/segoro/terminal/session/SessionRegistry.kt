@@ -24,12 +24,13 @@ object SessionRegistry : TabEventCallback {
         }
     }
 
-    fun createTab(appFilesDir: File, cols: Int, rows: Int, profileIndex: Int): TerminalTab {
+    fun createTab(appFilesDir: File, cols: Int, rows: Int, profileIndex: Int, after: TerminalTab? = null): TerminalTab {
         val tab = TerminalTab(appFilesDir, cols, rows, this)
         tab.setProfile(profileIndex)
         synchronized(tabs) {
-            tabs.add(tab)
-            activeTabIndex = tabs.lastIndex
+            val at = if (after != null && after in tabs) tabs.indexOf(after) + 1 else tabs.size
+            tabs.add(at, tab)
+            activeTabIndex = at
         }
         return tab
     }
