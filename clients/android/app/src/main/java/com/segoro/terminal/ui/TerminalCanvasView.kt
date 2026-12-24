@@ -13,6 +13,7 @@ import android.view.KeyEvent
 import android.view.Menu
 import android.view.MenuItem
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.inputmethod.BaseInputConnection
@@ -23,6 +24,7 @@ import com.segoro.terminal.core.CellRange
 import com.segoro.terminal.core.FrameParser
 import com.segoro.terminal.core.ParsedFrame
 import com.segoro.terminal.core.RenderRun
+import com.segoro.terminal.core.SearchHit
 import com.segoro.terminal.core.TerminalLink
 import com.segoro.terminal.core.TerminalText
 import kotlin.math.abs
@@ -37,6 +39,7 @@ interface TerminalInputListener {
     fun onControlKey(ctrlByte: Int)
     fun onGridResize(cols: Int, rows: Int)
     fun onScrollChanged(scrollBack: Int)
+    fun onFontSizeChanged(sp: Float)
     fun onLongPressMenu()
     fun onCopyText(text: String)
     fun onPasteRequest()
@@ -93,6 +96,29 @@ class TerminalCanvasView(
     private var lastTouchY = 0f
 
     @Volatile private var frame: ParsedFrame? = null
+    private var searchHits: List<SearchHit> = emptyList()
+    private var activeSearchIndex: Int = -1
+    private var isScaling = false
+
+    private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+            isScaling = true
+            clearSelection()
+            return true
+        }
+
+        override fun onScale(detector: ScaleGestureDetector): Boolean {
+            val factor = detector.scaleFactor
+            if (factor.isFinite() && factor > 0.5f && factor < 2.0f) {
+                setFontSizeSp(fontSizeSp * factor, notify = true)
+            }
+            return true
+        }
+
+        override fun onScaleEnd(detector: ScaleGestureDetector) {
+            isScaling = false
+        }
+    })
 
     private var selFixed: Pair<Int, Int>? = null
     private var selMoving: Pair<Int, Int>? = null
@@ -119,6 +145,21 @@ class TerminalCanvasView(
             }
             linkAt(e.x, e.y)?.let {
                 inputListener.onOpenLink(it.url)
+                return true
+            }
+            val f = frame
+            if (f != null && f.mouseMode > 0 && scrollBack == 0) {
+                val (row, col) = cellAt(e.x, e.y)
+                val col1 = (col + 1).coerceAtLeast(1)
+                val row1 = (row + 1).coerceAtLeast(1)
+                if (f.mouseMode == 2) {
+                    inputListener.onSpecialKey("\u001B[<0;$col1;${row1}M\u001B[<0;$col1;${row1}m")
+                } else if (col1 <= 223 && row1 <= 223) {
+                    val x = (32 + col1).toChar()
+                    val y = (32 + row1).toChar()
+                    inputListener.onSpecialKey("\u001B[M $x$y\u001B[M#$x$y")
+                }
+                requestFocus()
                 return true
             }
             focusAndShowKeyboard()
@@ -149,13 +190,40 @@ class TerminalCanvasView(
     }
 
     fun adjustFontSize(deltaSp: Float) {
-        val next = (fontSizeSp + deltaSp).coerceIn(MIN_FONT_SP, MAX_FONT_SP)
-        if (abs(next - fontSizeSp) >= 0.5f) {
+        setFontSizeSp(fontSizeSp + deltaSp, notify = true)
+    }
+
+    fun setFontSizeSp(targetSp: Float, notify: Boolean = false) {
+        val next = targetSp.coerceIn(MIN_FONT_SP, MAX_FONT_SP)
+        if (abs(next - fontSizeSp) >= 0.25f) {
             clearSelection()
             applyFontSize(next)
             recomputeGridSize(width, height)
             invalidate()
+            if (notify) {
+                inputListener.onFontSizeChanged(fontSizeSp)
+            }
         }
+    }
+
+    fun currentFontSizeSp(): Float = fontSizeSp
+
+    fun scrollToBack(targetScrollBack: Int) {
+        clearSelection()
+        val maxSb = frame?.scrollbackLen ?: targetScrollBack.coerceAtLeast(0)
+        val clamped = targetScrollBack.coerceIn(0, maxSb)
+        if (clamped != scrollBack) {
+            scrollBack = clamped
+            inputListener.onScrollChanged(scrollBack)
+        } else {
+            invalidate()
+        }
+    }
+
+    fun setSearchHighlights(hits: List<SearchHit>, activeIndex: Int) {
+        searchHits = hits
+        activeSearchIndex = activeIndex
+        invalidate()
     }
 
     private fun applyFontSize(sp: Float) {
@@ -388,6 +456,11 @@ class TerminalCanvasView(
             onSelectionTouch(event)
             return true
         }
+        scaleDetector.onTouchEvent(event)
+        if (isScaling || scaleDetector.isInProgress || event.pointerCount > 1) {
+            isDragging = false
+            return true
+        }
         val hadSelection = selection() != null
         gestureDetector.onTouchEvent(event)
         if (hadSelection || selection() != null) {
@@ -511,9 +584,12 @@ class TerminalCanvasView(
     }
 
     override fun onDraw(canvas: Canvas) {
-        canvas.drawColor(TerminalTheme.BG_GROUND)
-        val f = frame ?: return
+        val f = frame
+        val canvasBg = f?.defaultBg ?: TerminalTheme.BG_GROUND
+        canvas.drawColor(canvasBg)
+        if (f == null) return
 
+        val startAbsLine = if (f.altScreen) 0 else (f.scrollbackLen - scrollBack).coerceAtLeast(0)
         var y = padV.toFloat()
         for (r in 0 until f.rows) {
             val runs = f.lines.getOrNull(r)
@@ -522,7 +598,7 @@ class TerminalCanvasView(
                 for (run in runs) {
                     val x = padH + col * charWidth
                     val runWidth = run.text.length * charWidth
-                    if (run.bg != TerminalTheme.BG_GROUND) {
+                    if (run.bg != canvasBg) {
                         bgPaint.color = run.bg
                         canvas.drawRect(x, y, x + runWidth, y + lineHeight, bgPaint)
                     }
@@ -538,6 +614,23 @@ class TerminalCanvasView(
                         canvas.drawText(run.text, x, y + baselineOffset, textPaint)
                     }
                     col += run.text.length
+                }
+            }
+
+            if (searchHits.isNotEmpty()) {
+                val absLine = startAbsLine + r
+                for (i in searchHits.indices) {
+                    val hit = searchHits[i]
+                    if (hit.absLine != absLine) continue
+                    val startCol = hit.col.coerceIn(0, f.cols)
+                    val endCol = (hit.col + hit.len).coerceIn(startCol, f.cols)
+                    if (endCol > startCol) {
+                        bgPaint.color = if (i == activeSearchIndex) 0x8858A6FF.toInt() else 0x55E0B050.toInt()
+                        canvas.drawRect(
+                            padH + startCol * charWidth, y,
+                            padH + endCol * charWidth, y + lineHeight, bgPaint
+                        )
+                    }
                 }
             }
 
@@ -558,7 +651,7 @@ class TerminalCanvasView(
                 if (charUnder != ' ') {
                     textPaint.isFakeBoldText = false
                     textPaint.isUnderlineText = false
-                    textPaint.color = TerminalTheme.BG_GROUND
+                    textPaint.color = canvasBg
                     canvas.drawText(charUnder.toString(), cx, y + baselineOffset, textPaint)
                 }
             }

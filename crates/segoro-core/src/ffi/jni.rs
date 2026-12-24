@@ -5,7 +5,9 @@ use std::os::raw::{c_char, c_int, c_void};
 
 use crate::ffi::c_abi::{
     segoro_autocomplete_json, segoro_clear, segoro_create, segoro_destroy, segoro_feed_bytes,
-    segoro_render_frame, segoro_resize, segoro_string_free, segoro_visible_text, SegoroHandle,
+    segoro_profile_names_json, segoro_render_frame, segoro_resize, segoro_search_scrollback_json,
+    segoro_set_profile, segoro_string_free, segoro_take_clipboard, segoro_visible_text,
+    SegoroHandle,
 };
 
 #[repr(C)]
@@ -148,5 +150,80 @@ pub unsafe extern "C" fn Java_com_segoro_terminal_core_NativeBridge_nativeAutoco
     }
     let jstr = (vtable.new_string_utf)(env, json_ptr);
     segoro_string_free(json_ptr);
+    jstr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_segoro_terminal_core_NativeBridge_nativeTakeClipboard(
+    env: *mut *const JNINativeInterface,
+    _obj: *mut c_void,
+    handle: i64,
+) -> *mut c_void {
+    if env.is_null() || handle == 0 {
+        return std::ptr::null_mut();
+    }
+    let ptr = segoro_take_clipboard(handle as usize as *mut SegoroHandle);
+    if ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    let vtable = &**env;
+    let jstr = (vtable.new_string_utf)(env, ptr);
+    segoro_string_free(ptr);
+    jstr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_segoro_terminal_core_NativeBridge_nativeSearchScrollbackJson(
+    env: *mut *const JNINativeInterface,
+    _obj: *mut c_void,
+    handle: i64,
+    jquery: *mut c_void,
+) -> *mut c_void {
+    if env.is_null() || handle == 0 || jquery.is_null() {
+        return std::ptr::null_mut();
+    }
+    let vtable = &**env;
+    let chars = (vtable.get_string_utf_chars)(env, jquery, std::ptr::null_mut());
+    if chars.is_null() {
+        return std::ptr::null_mut();
+    }
+    let json_ptr = segoro_search_scrollback_json(handle as usize as *mut SegoroHandle, chars);
+    (vtable.release_string_utf_chars)(env, jquery, chars);
+    if json_ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    let jstr = (vtable.new_string_utf)(env, json_ptr);
+    segoro_string_free(json_ptr);
+    jstr
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_segoro_terminal_core_NativeBridge_nativeSetProfile(
+    _env: *mut *const JNINativeInterface,
+    _obj: *mut c_void,
+    handle: i64,
+    index: c_int,
+) -> c_int {
+    if handle == 0 {
+        return 0;
+    }
+    segoro_set_profile(handle as usize as *mut SegoroHandle, index)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_com_segoro_terminal_core_NativeBridge_nativeProfileNamesJson(
+    env: *mut *const JNINativeInterface,
+    _obj: *mut c_void,
+) -> *mut c_void {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    let ptr = segoro_profile_names_json();
+    if ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    let vtable = &**env;
+    let jstr = (vtable.new_string_utf)(env, ptr);
+    segoro_string_free(ptr);
     jstr
 }

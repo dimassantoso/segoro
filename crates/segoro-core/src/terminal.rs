@@ -92,6 +92,28 @@ enum ParseState {
     Charset,
 }
 
+/// Maximum decoded OSC 52 clipboard payload (64 KiB) to prevent memory abuse.
+const MAX_OSC52_DECODED_BYTES: usize = 64 * 1024;
+/// Maximum raw OSC 52 sequence buffer (~64 KiB base64-encoded + header).
+const MAX_OSC52_BUF_BYTES: usize = 90 * 1024;
+/// Maximum scrollback search results returned per query.
+pub const MAX_SEARCH_MATCHES: usize = 200;
+
+/// Single search hit in scrollback + viewport space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchMatch {
+    /// Absolute line index (0 = oldest scrollback line, sb_len = top row of live screen).
+    pub abs_line: usize,
+    /// Suggested `scroll_back` offset that brings this line into view.
+    pub scroll_back: usize,
+    /// Viewport row index when scrolled to `scroll_back`.
+    pub row: usize,
+    /// Starting column index in the line.
+    pub col: usize,
+    /// Match length in cells.
+    pub len: usize,
+}
+
 /// Platform-independent VT100 / xterm-256color terminal emulator.
 pub struct TerminalEmulator {
     pub cols: usize,
@@ -107,6 +129,9 @@ pub struct TerminalEmulator {
     pub current_dir: Option<String>,
     pub bracketed_paste: bool,
     pub app_cursor_keys: bool,
+    pub mouse_tracking: bool,
+    pub mouse_sgr: bool,
+    pub pending_clipboard: Option<String>,
     pub bell_count: u64,
     pub alt_screen_active: bool,
 
@@ -119,6 +144,7 @@ pub struct TerminalEmulator {
     state: ParseState,
     csi_buf: String,
     osc_buf: String,
+    osc_overflow: bool,
     utf8_buf: Vec<u8>,
 }
 
@@ -141,6 +167,9 @@ impl TerminalEmulator {
             current_dir: None,
             bracketed_paste: false,
             app_cursor_keys: false,
+            mouse_tracking: false,
+            mouse_sgr: false,
+            pending_clipboard: None,
             bell_count: 0,
             alt_screen_active: false,
             saved_cursor: (0, 0, CellAttrs::default()),
@@ -152,6 +181,7 @@ impl TerminalEmulator {
             state: ParseState::Normal,
             csi_buf: String::new(),
             osc_buf: String::new(),
+            osc_overflow: false,
             utf8_buf: Vec::with_capacity(4),
         }
     }
@@ -233,6 +263,84 @@ impl TerminalEmulator {
         }
     }
 
+    /// Consume and return the latest OSC 52 clipboard payload, if any.
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.pending_clipboard.take()
+    }
+
+    /// Case-insensitive search across scrollback and active screen, newest lines first.
+    pub fn search_scrollback(&self, query: &str, max_matches: usize) -> Vec<SearchMatch> {
+        let query_chars: Vec<char> = query
+            .chars()
+            .take(256)
+            .map(|c| c.to_lowercase().next().unwrap_or(c))
+            .collect();
+        if query_chars.is_empty() {
+            return Vec::new();
+        }
+        let limit = max_matches.min(MAX_SEARCH_MATCHES);
+        if limit == 0 {
+            return Vec::new();
+        }
+
+        let sb_len = if self.alt_screen_active {
+            0
+        } else {
+            self.scrollback.len()
+        };
+        let total = sb_len + self.rows;
+        let qlen = query_chars.len();
+        let mut results = Vec::new();
+
+        for abs_line in (0..total).rev() {
+            let Some(line) = self.line_at(abs_line) else {
+                continue;
+            };
+            if line.len() < qlen {
+                continue;
+            }
+            let mut col = 0;
+            while col + qlen <= line.len() {
+                let mut matched = true;
+                for offset in 0..qlen {
+                    let lc = line[col + offset]
+                        .ch
+                        .to_lowercase()
+                        .next()
+                        .unwrap_or(line[col + offset].ch);
+                    if lc != query_chars[offset] {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    let scroll_back = if abs_line >= sb_len {
+                        0
+                    } else {
+                        let desired_start = abs_line.saturating_sub(self.rows / 3);
+                        sb_len.saturating_sub(desired_start).min(sb_len)
+                    };
+                    let start_line = sb_len.saturating_sub(scroll_back);
+                    let row = abs_line.saturating_sub(start_line);
+                    results.push(SearchMatch {
+                        abs_line,
+                        scroll_back,
+                        row,
+                        col,
+                        len: qlen,
+                    });
+                    if results.len() >= limit {
+                        return results;
+                    }
+                    col += qlen;
+                } else {
+                    col += 1;
+                }
+            }
+        }
+        results
+    }
+
     /// Extract visible screen text (used for copy, search, and diagnostics).
     pub fn visible_text(&self) -> String {
         let mut out = String::new();
@@ -268,6 +376,7 @@ impl TerminalEmulator {
         // CAN / SUB abort any escape sequence or partial UTF-8 character
         if b == 0x18 || b == 0x1A {
             self.state = ParseState::Normal;
+            self.osc_overflow = false;
             self.utf8_buf.clear();
             return;
         }
@@ -334,6 +443,7 @@ impl TerminalEmulator {
                 }
                 b']' => {
                     self.osc_buf.clear();
+                    self.osc_overflow = false;
                     self.state = ParseState::Osc;
                 }
                 b'(' | b')' | b'*' | b'+' => {
@@ -390,18 +500,37 @@ impl TerminalEmulator {
             ParseState::Osc => {
                 if b == 0x07 {
                     let osc = std::mem::take(&mut self.osc_buf);
-                    self.handle_osc(&osc);
+                    let overflowed = std::mem::replace(&mut self.osc_overflow, false);
+                    if !overflowed {
+                        self.handle_osc(&osc);
+                    }
                     self.state = ParseState::Normal;
                 } else if b == 0x1B {
                     self.state = ParseState::OscEsc;
-                } else if self.osc_buf.len() < 512 {
-                    self.osc_buf.push(b as char);
+                } else if !self.osc_overflow {
+                    let max_len = if self.osc_buf.starts_with("52;") {
+                        MAX_OSC52_BUF_BYTES
+                    } else {
+                        512
+                    };
+                    if self.osc_buf.len() < max_len {
+                        self.osc_buf.push(b as char);
+                    } else {
+                        self.osc_overflow = true;
+                        self.osc_buf.clear();
+                    }
                 }
             }
             ParseState::OscEsc => {
                 if b == b'\\' {
                     let osc = std::mem::take(&mut self.osc_buf);
-                    self.handle_osc(&osc);
+                    let overflowed = std::mem::replace(&mut self.osc_overflow, false);
+                    if !overflowed {
+                        self.handle_osc(&osc);
+                    }
+                } else {
+                    self.osc_overflow = false;
+                    self.osc_buf.clear();
                 }
                 self.state = ParseState::Normal;
             }
@@ -415,6 +544,10 @@ impl TerminalEmulator {
         self.cursor_visible = true;
         self.bracketed_paste = false;
         self.app_cursor_keys = false;
+        self.mouse_tracking = false;
+        self.mouse_sgr = false;
+        self.pending_clipboard = None;
+        self.osc_overflow = false;
         self.scroll_top = 0;
         self.scroll_bottom = self.rows.saturating_sub(1);
         self.wrap_pending = false;
@@ -550,6 +683,24 @@ impl TerminalEmulator {
                             let decoded = percent_decode(path);
                             if !decoded.is_empty() {
                                 self.current_dir = Some(decoded);
+                            }
+                        }
+                    }
+                }
+                "52" => {
+                    // OSC 52 clipboard write: 52;<selection>;<base64>
+                    // Clipboard read queries (`?`) are intentionally ignored for security.
+                    if let Some((_selection, b64_raw)) = rest.split_once(';') {
+                        let b64 = b64_raw.trim();
+                        if !b64.is_empty() && b64 != "?" {
+                            if let Some(decoded) =
+                                decode_base64_capped(b64, MAX_OSC52_DECODED_BYTES)
+                            {
+                                if let Ok(text) = String::from_utf8(decoded) {
+                                    if !text.is_empty() {
+                                        self.pending_clipboard = Some(text);
+                                    }
+                                }
                             }
                         }
                     }
@@ -776,6 +927,8 @@ impl TerminalEmulator {
                     match code {
                         1 => self.app_cursor_keys = true,
                         25 => self.cursor_visible = true,
+                        1000 | 1002 | 1003 => self.mouse_tracking = true,
+                        1006 => self.mouse_sgr = true,
                         1049 | 1047 | 47 => self.enter_alt_screen(),
                         2004 => self.bracketed_paste = true,
                         _ => {}
@@ -787,6 +940,8 @@ impl TerminalEmulator {
                     match code {
                         1 => self.app_cursor_keys = false,
                         25 => self.cursor_visible = false,
+                        1000 | 1002 | 1003 => self.mouse_tracking = false,
+                        1006 => self.mouse_sgr = false,
                         1049 | 1047 | 47 => self.leave_alt_screen(),
                         2004 => self.bracketed_paste = false,
                         _ => {}
@@ -877,6 +1032,87 @@ mod tests {
         emu.feed(b"a\x1b[38;5\x18b\xe2\x95\x18c\x1b]0;ti\x18d");
         assert_eq!(emu.visible_text().lines().next(), Some("abcd"));
     }
+
+    #[test]
+    fn osc52_clipboard_sets_and_ignores_queries() {
+        let mut emu = TerminalEmulator::new(40, 10);
+        // "hello segoro" in base64 = aGVsbG8gc2Vnb3Jv
+        emu.feed(b"\x1b]52;c;aGVsbG8gc2Vnb3Jv\x07");
+        assert_eq!(emu.take_clipboard().as_deref(), Some("hello segoro"));
+        assert_eq!(emu.take_clipboard(), None);
+
+        // ST terminator also works
+        emu.feed(b"\x1b]52;c;b2s=\x1b\\");
+        assert_eq!(emu.take_clipboard().as_deref(), Some("ok"));
+
+        // Read query `?` must be ignored
+        emu.feed(b"\x1b]52;c;?\x07");
+        assert_eq!(emu.take_clipboard(), None);
+    }
+
+    #[test]
+    fn sgr_mouse_modes_toggle_cleanly() {
+        let mut emu = TerminalEmulator::new(40, 10);
+        assert!(!emu.mouse_tracking && !emu.mouse_sgr);
+        emu.feed(b"\x1b[?1000;1006h");
+        assert!(emu.mouse_tracking && emu.mouse_sgr);
+        emu.feed(b"\x1b[?1000l");
+        assert!(!emu.mouse_tracking && emu.mouse_sgr);
+        emu.feed(b"\x1b[?1006l");
+        assert!(!emu.mouse_tracking && !emu.mouse_sgr);
+    }
+
+    #[test]
+    fn scrollback_search_finds_newest_first() {
+        let mut emu = TerminalEmulator::new(40, 4);
+        emu.feed(b"first error line\r\n");
+        emu.feed(b"ok line\r\n");
+        emu.feed(b"line 3\r\n");
+        emu.feed(b"line 4\r\n");
+        emu.feed(b"line 5\r\n");
+        emu.feed(b"second ERROR here");
+        let hits = emu.search_scrollback("error", 20);
+        assert_eq!(hits.len(), 2);
+        // Newest match first (in live screen, scroll_back == 0)
+        assert_eq!(hits[0].scroll_back, 0);
+        assert_eq!(hits[0].col, 7);
+        assert_eq!(hits[0].len, 5);
+        // Older match in scrollback
+        assert!(hits[1].scroll_back > 0);
+        assert_eq!(hits[1].col, 6);
+    }
+}
+
+fn decode_base64_capped(input: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() * 3 / 4).min(max_bytes));
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            if out.len() >= max_bytes {
+                return None;
+            }
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
 }
 
 fn percent_decode(input: &str) -> String {

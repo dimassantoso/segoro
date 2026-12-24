@@ -1,5 +1,4 @@
 use crate::mobile_bridge::MobileTerminalBridge;
-use crate::terminal::TermColor;
 
 fn format_hex_rgb(r: u8, g: u8, b: u8) -> [u8; 6] {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -28,9 +27,23 @@ pub(crate) fn render_frame_string(bridge: &MobileTerminalBridge, scroll_back: us
     let clamped_scroll = scroll_back.min(sb_len);
     let start_line = sb_len.saturating_sub(clamped_scroll);
 
-    let mut out = String::with_capacity(rows * (cols + 16) + 64);
+    let mouse_mode: u8 = if emu.mouse_tracking && emu.mouse_sgr {
+        2
+    } else if emu.mouse_tracking {
+        1
+    } else {
+        0
+    };
+    let bg_hex = format_hex_rgb(
+        profile.background.r,
+        profile.background.g,
+        profile.background.b,
+    );
+    let bg_hex_str = std::str::from_utf8(&bg_hex).unwrap_or("000000");
+
+    let mut out = String::with_capacity(rows * (cols + 16) + 80);
     out.push_str(&format!(
-        "{},{},{},{},{},{},{}\n",
+        "{},{},{},{},{},{},{},{},{}\n",
         cols,
         rows,
         emu.cursor_col,
@@ -42,6 +55,8 @@ pub(crate) fn render_frame_string(bridge: &MobileTerminalBridge, scroll_back: us
         },
         sb_len,
         if emu.alt_screen_active { 1 } else { 0 },
+        mouse_mode,
+        bg_hex_str,
     ));
 
     for r in 0..rows {
@@ -51,26 +66,10 @@ pub(crate) fn render_frame_string(bridge: &MobileTerminalBridge, scroll_back: us
                 let cell = line.get(c).copied().unwrap_or_default();
                 let attrs = cell.attrs;
 
-                let (mut fg_r, mut fg_g, mut fg_b) = match attrs.fg {
-                    TermColor::DefaultFg => {
-                        if attrs.bold {
-                            (255u8, 255u8, 255u8)
-                        } else {
-                            (242u8, 242u8, 242u8)
-                        }
-                    }
-                    other => {
-                        let rgb = other.resolve_fg(profile, attrs.bold);
-                        (rgb.r, rgb.g, rgb.b)
-                    }
-                };
-                let (mut bg_r, mut bg_g, mut bg_b) = match attrs.bg {
-                    TermColor::DefaultBg => (0u8, 0u8, 0u8),
-                    other => {
-                        let rgb = other.resolve_bg(profile);
-                        (rgb.r, rgb.g, rgb.b)
-                    }
-                };
+                let fg_rgb = attrs.fg.resolve_fg(profile, attrs.bold);
+                let bg_rgb = attrs.bg.resolve_bg(profile);
+                let (mut fg_r, mut fg_g, mut fg_b) = (fg_rgb.r, fg_rgb.g, fg_rgb.b);
+                let (mut bg_r, mut bg_g, mut bg_b) = (bg_rgb.r, bg_rgb.g, bg_rgb.b);
 
                 if attrs.inverse {
                     std::mem::swap(&mut fg_r, &mut bg_r);
