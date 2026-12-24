@@ -4,6 +4,11 @@ import Foundation
 import NIO
 import NIOSSH
 
+enum HostKeyRejectedError: LocalizedError {
+    case rejected
+    var errorDescription: String? { "SSH host key was not trusted." }
+}
+
 struct HostKeyPrompt: Identifiable {
     let id = UUID()
     let title: String
@@ -95,7 +100,7 @@ final class TofuHostKeyDelegate: NIOSSHClientServerAuthenticationDelegate, @unch
                 KnownHostsStore.shared.save(host: host, port: port, openSSHKey: presented)
                 validationCompletePromise.succeed(())
             } else {
-                validationCompletePromise.fail(InvalidHostKey())
+                validationCompletePromise.fail(HostKeyRejectedError.rejected)
             }
         }
     }
