@@ -95,7 +95,9 @@ bash scripts/build-ios.sh
 
 ## CI/CD & Releasing
 
-`.github/workflows/release.yml` publishes a release for any pushed `v*` tag. It also builds both apps, without publishing, when a pull request is opened or pushed to, or by hand with **Run workflow**. Pushing to a branch runs nothing.
+`.github/workflows/release.yml` publishes a release for any pushed `v*` tag. It also builds both apps, without publishing, when a pull request is opened or pushed to. `.github/workflows/ci.yml` runs the Rust tests and checks for the same pull requests. Nothing else starts a build, including a push to `main`.
+
+Changes are recorded in `docs/CHANGELOG/`, one file per change.
 
 1. **`build-android`** runs on `ubuntu-24.04-arm` using [rakit](https://github.com/dimassantoso/rakit), and signs with the release key from the repository's secrets. See `docs/RELEASING.md`.
 2. **`build-ios`** runs on `macos-15` to compile `SegoroCore.xcframework`, and uses rakit to run Xcode and package the unsigned `.ipa`.

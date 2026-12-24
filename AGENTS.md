@@ -24,4 +24,6 @@ description: Segoro project architecture, mobile terminal UX, Rust core invarian
 - **CI/CD runners**: `build-android` runs on `ubuntu-24.04-arm` and `build-ios` on `macos-15`, because SwiftUI and asset catalogs need Xcode. Both use [rakit](https://github.com/dimassantoso/rakit), configured in `rakit.toml`. See `docs/RELEASING.md`.
 - **Self-hosted safety**: This repository is public. `release.yml` also runs for pull requests, so never give one of its jobs a self-hosted runner without excluding `pull_request` events, as `docs/RELEASING.md` shows.
 - **Two Android builds**: Keep SDK levels and library versions the same in `clients/android/app/build.gradle`, `rakit.toml` and `scripts/fetch-android-libs.sh`.
+- **Build triggers**: Workflows run only for a pushed `v*` tag, a new pull request, and new pushes to a pull request. Do not add branch-push, schedule, or manual triggers.
+- **Changelog**: Record every change in a new file `docs/CHANGELOG/<YYYYMMDD><unix>_<title>.md` (`date +%Y%m%d%s`, title in lowercase snake_case), in the same commit or pull request as the change.
 - **Versioning**: Releases take the version of both apps from the tag, which must be `vMAJOR.MINOR.PATCH`. The versions in `build.gradle`, `project.yml` and `rakit.toml` only matter for local builds.

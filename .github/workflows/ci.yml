@@ -1,12 +1,17 @@
 name: CI Checks
 
+# Runs only when a pull request is opened or pushed to. The iOS sources are compiled by release.yml.
 on:
-  push:
-    branches: [main]
   pull_request:
+    types: [opened, synchronize]
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # A new push to a pull request replaces the checks of the previous one.
+  cancel-in-progress: true
 
 defaults:
   run:
@@ -68,16 +73,3 @@ jobs:
             echo "::error::Em dash found in mobile UI sources"
             exit 1
           fi
-
-  swift-syntax:
-    name: Swift Syntax Check
-    runs-on: macos-15
-    timeout-minutes: 10
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Parse all iOS Swift sources
-        run: swiftc -parse clients/ios/Sources/*.swift

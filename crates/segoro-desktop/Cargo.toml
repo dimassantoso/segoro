@@ -10,5 +10,5 @@ path = "src/main.rs"
 
 [dependencies]
 segoro-core = { path = "../segoro-core" }
-eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "clipboard"] }
+eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "clipboard", "x11", "wayland"] }
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }

@@ -19,14 +19,11 @@ Releases up to v0.0.1 were signed with a debug key. Users of those have to unins
 
 ## Try it without publishing
 
-Every pull request builds both apps and never publishes. To do the same for a branch:
+Open a pull request. Opening it, and each push to it, builds both apps and never publishes. Nothing else starts a
+build except a tag. To repeat a failed build, use **Re-run jobs** on the run's page.
 
-```bash
-gh workflow run release.yml --ref main -f release_tag=v0.0.2 -f publish_release=false
-```
-
-Download the APK and IPA from the run's page. Pull requests, and test builds without the signing
-secrets, use a throwaway key, so uninstall it before you install a real release.
+Download the APK and IPA from the run's page. Pull requests use a throwaway key, so uninstall that build before you
+install a real release.
 
 ## Use your own runner for Android
 
