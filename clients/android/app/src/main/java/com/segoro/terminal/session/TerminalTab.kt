@@ -9,7 +9,10 @@ interface TabEventCallback {
     fun onTabSshStatusChanged(tab: TerminalTab, connectedSshLabel: String?, endMessage: String?)
     fun onTabConfirmHostKey(tab: TerminalTab, message: String): Boolean
     fun onTabPromptSecret(tab: TerminalTab, title: String, prompt: String): String?
+    fun onTabPromptPassword(tab: TerminalTab, target: SshTarget): String?
 }
+
+class TypedPassword(val value: String, val save: Boolean)
 
 /**
  * Owns one terminal tab: its Rust VT100 emulator handle, local/SSH session manager,
@@ -32,6 +35,9 @@ class TerminalTab(
     /** Name the user gave this tab. Null while it is named automatically. */
     var customName: String? = null
     var savedHostLabel: String? = null
+
+    /** Passwords typed for the current connection, until the server accepts or refuses them. */
+    val typedPasswords = HashMap<SshTarget, TypedPassword>()
     var remoteTitle: String? = null
     var lastSshTarget: SshTarget? = null
     var lastKeyId: String? = null
@@ -121,4 +127,7 @@ class TerminalTab(
 
     override fun onPromptSecret(title: String, prompt: String): String? =
         callback.onTabPromptSecret(this, title, prompt)
+
+    override fun onPromptPassword(target: SshTarget): String? =
+        callback.onTabPromptPassword(this, target)
 }

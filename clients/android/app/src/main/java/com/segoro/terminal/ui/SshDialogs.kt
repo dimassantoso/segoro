@@ -19,6 +19,7 @@ import com.segoro.terminal.session.SavedSnippet
 import com.segoro.terminal.session.SnippetStore
 import com.segoro.terminal.session.SshTarget
 import com.segoro.terminal.session.TerminalSessionManager
+import com.segoro.terminal.session.TypedPassword
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
@@ -31,7 +32,8 @@ data class SshConnectRequest(
     val inlineKey: String?,
     val jumpHostId: String?,
     val localForwards: List<LocalForward>,
-    val autoReconnect: Boolean
+    val autoReconnect: Boolean,
+    val savePassword: Boolean = false
 )
 
 /**
@@ -71,6 +73,7 @@ object SshDialogs {
         val labels = hosts.map { h ->
             val tags = buildString {
                 if (h.keyId != null) append(" [key]")
+                if (hostStore.passwords.has(h.toTarget())) append(" [password]")
                 if (h.jumpHostId != null) append(" [jump]")
                 if (h.localForwards.isNotEmpty()) append(" [-L]")
             }
@@ -136,11 +139,16 @@ object SshDialogs {
             .setTitle("Manage Saved Hosts")
             .setItems(labels) { _, which ->
                 val h = hosts[which]
+                val actions = ArrayList<String>().apply {
+                    add("Edit host")
+                    if (hostStore.passwords.has(h.toTarget())) add("Forget password")
+                    add("Delete host")
+                }
                 AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                     .setTitle(h.label)
-                    .setItems(arrayOf("Edit host", "Delete host")) { _, act ->
-                        when (act) {
-                            0 -> showConnectDialog(
+                    .setItems(actions.toTypedArray()) { _, act ->
+                        when (actions[act]) {
+                            "Edit host" -> showConnectDialog(
                                 activity = activity,
                                 hostStore = hostStore,
                                 keyStore = keyStore,
@@ -152,7 +160,11 @@ object SshDialogs {
                                 onImportConfig = { showImportConfigDialog(activity, hostStore, onToast) },
                                 onError = onError
                             )
-                            1 -> {
+                            "Forget password" -> {
+                                hostStore.passwords.delete(h.toTarget())
+                                onToast("Forgot the password for ${h.label}")
+                            }
+                            else -> {
                                 hostStore.delete(h.id)
                                 onToast("Removed ${h.label}")
                             }
@@ -254,13 +266,13 @@ object SshDialogs {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         }
         val saveCheck = CheckBox(activity).apply {
-            text = "Save host (password is never saved)"
+            text = "Save host"
             isChecked = editingHost != null
             setTextColor(TerminalTheme.TEXT_SECONDARY)
             textSize = 12f
         }
         val autoReconnectCheck = CheckBox(activity).apply {
-            text = "Auto-reconnect on network recovery (key auth)"
+            text = "Auto-reconnect on network recovery (key or saved password)"
             isChecked = editingHost?.autoReconnect ?: true
             setTextColor(TerminalTheme.TEXT_SECONDARY)
             textSize = 12f
@@ -290,8 +302,9 @@ object SshDialogs {
             if (preIdx >= 0) setSelection(preIdx + 1)
         }
 
+        val hasSavedPassword = editingHost != null && hostStore.passwords.has(editingHost.toTarget())
         val passwordField = EditText(activity).apply {
-            hint = "Leave blank to prompt or use key"
+            hint = if (hasSavedPassword) "Saved. Leave blank to keep it" else "Leave blank to prompt or use key"
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
@@ -318,6 +331,8 @@ object SshDialogs {
         wrap.addView(autoReconnectCheck)
         wrap.addView(fieldLabel("Password"))
         wrap.addView(passwordField)
+        val savePasswordCheck = savePasswordCheck(activity, checked = hasSavedPassword)
+        wrap.addView(savePasswordCheck)
         wrap.addView(fieldLabel("Inline private key (optional)"))
         wrap.addView(keyField)
 
@@ -364,6 +379,7 @@ object SshDialogs {
                                 existingId = editingHost?.id
                             )
                         }
+                        if (hasSavedPassword && !savePasswordCheck.isChecked) hostStore.passwords.delete(target)
                         val pw = passwordField.text.toString().takeIf { it.isNotEmpty() }
                         val inlineKey = keyField.text.toString().takeIf { it.isNotBlank() }
                         passwordField.setText("")
@@ -376,7 +392,8 @@ object SshDialogs {
                                 inlineKey = inlineKey,
                                 jumpHostId = selectedJumpId,
                                 localForwards = forwards,
-                                autoReconnect = autoRecon
+                                autoReconnect = autoRecon,
+                                savePassword = savePasswordCheck.isChecked
                             )
                         )
                     }
@@ -672,8 +689,24 @@ object SshDialogs {
         isCancelled: () -> Boolean,
         title: String,
         prompt: String
-    ): String? {
-        val answer = AtomicReference<String?>(null)
+    ): String? = promptBlocking(activity, isCancelled, title, prompt, saveChecked = null)?.value
+
+    /** Like [promptSecretBlocking], with a box to save the password. */
+    fun promptPasswordBlocking(
+        activity: Activity,
+        isCancelled: () -> Boolean,
+        prompt: String,
+        saveChecked: Boolean
+    ): TypedPassword? = promptBlocking(activity, isCancelled, "SSH Password", prompt, saveChecked)
+
+    private fun promptBlocking(
+        activity: Activity,
+        isCancelled: () -> Boolean,
+        title: String,
+        prompt: String,
+        saveChecked: Boolean?
+    ): TypedPassword? {
+        val answer = AtomicReference<TypedPassword?>(null)
         val latch = CountDownLatch(1)
         activity.runOnUiThread {
             if (isCancelled() || activity.isFinishing || activity.isDestroyed) {
@@ -685,10 +718,12 @@ object SshDialogs {
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
                 hint = "Password"
             }
+            val saveCheck = saveChecked?.let { savePasswordCheck(activity, it) }
             val wrap = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 8), TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 4))
                 addView(field)
+                if (saveCheck != null) addView(saveCheck)
             }
             AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(title)
@@ -696,7 +731,7 @@ object SshDialogs {
                 .setView(wrap)
                 .setCancelable(false)
                 .setPositiveButton("Connect") { _, _ ->
-                    answer.set(field.text.toString())
+                    answer.set(TypedPassword(field.text.toString(), saveCheck?.isChecked == true))
                     latch.countDown()
                 }
                 .setNegativeButton("Cancel") { _, _ ->
@@ -707,5 +742,12 @@ object SshDialogs {
         }
         runCatching { latch.await() }
         return answer.get()
+    }
+
+    private fun savePasswordCheck(activity: Activity, checked: Boolean) = CheckBox(activity).apply {
+        text = "Save password (encrypted on this phone)"
+        isChecked = checked
+        setTextColor(TerminalTheme.TEXT_SECONDARY)
+        textSize = 12f
     }
 }

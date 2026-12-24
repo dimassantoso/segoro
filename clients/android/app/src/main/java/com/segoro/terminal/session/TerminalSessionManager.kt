@@ -36,6 +36,7 @@ interface SessionListener {
     fun onStatusChanged(connectedSshLabel: String?, endMessage: String? = null)
     fun onConfirmHostKey(message: String): Boolean
     fun onPromptSecret(title: String, prompt: String): String?
+    fun onPromptPassword(target: SshTarget): String?
 }
 
 /**
@@ -48,12 +49,15 @@ class TerminalSessionManager(
 ) {
     companion object {
         private const val CONNECT_TIMEOUT_MS = 15_000
-        private const val KEEPALIVE_INTERVAL_MS = 15_000
-        private const val KEEPALIVE_MAX_COUNT = 12 // tolerate ~3 min without network
+        private const val KEEPALIVE_INTERVAL_MS = 30_000
+        private const val KEEPALIVE_BACKGROUND_MS = 120_000
+        private const val KEEPALIVE_MAX_COUNT = 6 // tolerate ~3 min without network on screen
         // Printed after each local command, followed by the working directory and BEL.
         private const val LOCAL_DONE_MARKER = "\u001B]9;SEGORO_DONE;"
         private val VALID_HOST_REGEX = Regex("""^[A-Za-z0-9._:\-\[\]]{1,253}$""")
         private val VALID_USER_REGEX = Regex("""^[A-Za-z0-9._\-]{1,64}$""")
+
+        private val ONE_TIME_WORDS = listOf("one-time", "one time", "otp", "code", "token", "new password")
 
         private val cryptoInitialized = AtomicBoolean(false)
 
@@ -65,6 +69,13 @@ class TerminalSessionManager(
                 }
             }
         }
+
+        /** True for `Password:` prompts, but not for one-time codes, which must not be saved. */
+        fun isPasswordPrompt(label: String): Boolean =
+            label.contains("password", ignoreCase = true) && !isOneTimePrompt(label)
+
+        private fun isOneTimePrompt(label: String): Boolean =
+            ONE_TIME_WORDS.any { label.contains(it, ignoreCase = true) }
 
         fun parseSshCommand(line: String): Result<SshTarget>? {
             val tokens = line.trim().split(Regex("""\s+""")).filter { it.isNotEmpty() }
@@ -158,8 +169,13 @@ class TerminalSessionManager(
     @Volatile private var sshLabel: String? = null
     @Volatile private var connecting = false
     @Volatile private var closed = false
+    @Volatile private var inBackground = false
     @Volatile private var ptyCols = 52
     @Volatile private var ptyRows = 24
+
+    /** True when the last connection broke, not when it was ended on purpose. */
+    @Volatile var wasDropped = false
+        private set
 
     val isSshConnected: Boolean
         get() = sshChannel?.isConnected == true && sshSession?.isConnected == true
@@ -287,6 +303,23 @@ class TerminalSessionManager(
         }
     }
 
+    private val keepAliveMs: Int
+        get() = if (inBackground) KEEPALIVE_BACKGROUND_MS else KEEPALIVE_INTERVAL_MS
+
+    fun setInBackground(background: Boolean) {
+        if (inBackground == background) return
+        inBackground = background
+        runCatching { sshJumpSession?.setServerAliveInterval(keepAliveMs) }
+        runCatching { sshSession?.setServerAliveInterval(keepAliveMs) }
+        if (!background) pingSsh() // Find out early if the connection died meanwhile
+    }
+
+    fun pingSsh() {
+        val session = sshSession ?: return
+        if (closed) return
+        ioExecutor.execute { runCatching { session.sendKeepAliveMsg() } }
+    }
+
     fun openSftpChannel(): ChannelSftp? {
         val sess = sshSession ?: return null
         if (!sess.isConnected) return null
@@ -321,6 +354,7 @@ class TerminalSessionManager(
             var session: Session? = null
             var channel: ChannelShell? = null
             var established = false
+            var dropped = false
             var endReason = "Disconnected from ${target.display()}."
             val keyBytes = privateKeyBytes
                 ?: privateKeyPem?.trim()?.takeIf { it.isNotEmpty() }?.toByteArray(StandardCharsets.UTF_8)
@@ -350,14 +384,14 @@ class TerminalSessionManager(
                     jumpSession = js
                     js.setConfig("StrictHostKeyChecking", "ask")
                     js.setConfig("PreferredAuthentications", "publickey,keyboard-interactive,password")
-                    js.setServerAliveInterval(KEEPALIVE_INTERVAL_MS)
+                    js.setServerAliveInterval(keepAliveMs)
                     js.setServerAliveCountMax(KEEPALIVE_MAX_COUNT)
                     val jumpPwBytes = jumpHop.password?.takeIf { it.isNotEmpty() }?.toByteArray(StandardCharsets.UTF_8)
                     if (jumpPwBytes != null) {
                         js.setPassword(jumpPwBytes)
                         jumpPwBytes.fill(0)
                     }
-                    js.userInfo = buildUserInfo(jumpHop.password, null, "Jump Host Password")
+                    js.userInfo = buildUserInfo(jumpHop.target, jumpHop.password, null)
                     js.connect(CONNECT_TIMEOUT_MS)
                     sshJumpSession = js
 
@@ -380,14 +414,14 @@ class TerminalSessionManager(
                 }
                 session.setConfig("StrictHostKeyChecking", "ask")
                 session.setConfig("PreferredAuthentications", "publickey,keyboard-interactive,password")
-                session.setServerAliveInterval(KEEPALIVE_INTERVAL_MS)
+                session.setServerAliveInterval(keepAliveMs)
                 session.setServerAliveCountMax(KEEPALIVE_MAX_COUNT)
 
                 if (initPwBytes != null) {
                     session.setPassword(initPwBytes)
                 }
 
-                session.userInfo = buildUserInfo(initialPassword, keyPassphrase, "SSH Password")
+                session.userInfo = buildUserInfo(target, initialPassword, keyPassphrase)
                 session.connect(CONNECT_TIMEOUT_MS)
 
                 for (fwd in localForwards) {
@@ -423,6 +457,7 @@ class TerminalSessionManager(
                 sshLabel = target.display()
                 connecting = false
                 established = true
+                wasDropped = false
                 listener.onStatusChanged(sshLabel)
 
                 val reader = InputStreamReader(input, StandardCharsets.UTF_8)
@@ -432,9 +467,12 @@ class TerminalSessionManager(
                     if (n < 0 || sshSession !== session) break
                     if (n > 0) listener.onTerminalBytes(String(buf, 0, n), isSshStream = true)
                 }
+                dropped = brokeOff(session, channel)
+                if (dropped) endReason = "Connection to ${target.display()} lost."
             } catch (e: Exception) {
                 val msg = e.message ?: e.javaClass.simpleName
                 if (established) {
+                    dropped = true
                     endReason = "Connection to ${target.display()} lost: $msg"
                 } else {
                     listener.onTerminalBytes("[ssh] Connection failed: $msg\r\n", isSshStream = false)
@@ -455,6 +493,7 @@ class TerminalSessionManager(
                     sshIn = null
                     listener.onLocalCommandFinished()
                 } else if (sshSession === session) {
+                    wasDropped = dropped
                     sshChannel = null
                     sshSession = null
                     sshJumpSession = null
@@ -466,10 +505,24 @@ class TerminalSessionManager(
         }
     }
 
+    /** After the output ends: false if the remote shell exited, true if the connection died. */
+    private fun brokeOff(session: Session, channel: ChannelShell): Boolean {
+        repeat(10) {
+            if (channel.exitStatus >= 0) return false
+            if (!session.isConnected) return true
+            Thread.sleep(50)
+        }
+        return false
+    }
+
+    fun forgetDrop() {
+        wasDropped = false
+    }
+
     private fun buildUserInfo(
+        target: SshTarget,
         initialPassword: String?,
-        keyPassphrase: String?,
-        promptTitle: String
+        keyPassphrase: String?
     ): UserInfo = object : UserInfo, UIKeyboardInteractive {
         private var passwordValue: String? = initialPassword
 
@@ -483,8 +536,8 @@ class TerminalSessionManager(
         override fun promptPassphrase(message: String): Boolean = !keyPassphrase.isNullOrEmpty()
 
         override fun promptPassword(message: String): Boolean {
-            if (!passwordValue.isNullOrEmpty()) return true
-            val entered = listener.onPromptSecret(promptTitle, message)
+            // JSch already tried the initial password, so being asked means it was refused.
+            val entered = listener.onPromptPassword(target)
             passwordValue = entered
             return entered != null
         }
@@ -501,7 +554,7 @@ class TerminalSessionManager(
             echo: BooleanArray?
         ): Array<String>? {
             if (prompt == null || prompt.isEmpty()) return emptyArray()
-            if (prompt.size == 1 && (echo == null || !echo[0]) && !passwordValue.isNullOrEmpty()) {
+            if (prompt.size == 1 && (echo == null || !echo[0]) && !isOneTimePrompt(prompt[0]) && !passwordValue.isNullOrEmpty()) {
                 val pw = passwordValue!!
                 passwordValue = null
                 return arrayOf(pw)
@@ -509,10 +562,11 @@ class TerminalSessionManager(
             val responses = Array(prompt.size) { "" }
             for (idx in prompt.indices) {
                 val label = prompt[idx].ifBlank { "Authentication" }
-                val answer = listener.onPromptSecret(
-                    name?.ifBlank { "SSH Login" } ?: "SSH Login",
-                    label
-                ) ?: return null
+                val answer = if (isPasswordPrompt(label)) {
+                    listener.onPromptPassword(target)
+                } else {
+                    listener.onPromptSecret(name?.ifBlank { "SSH Login" } ?: "SSH Login", label)
+                } ?: return null
                 responses[idx] = answer
             }
             return responses
@@ -520,6 +574,7 @@ class TerminalSessionManager(
     }
 
     fun disconnectSsh(silent: Boolean = false) {
+        if (!silent) wasDropped = false
         val label = sshLabel
         val ch = sshChannel
         val sess = sshSession

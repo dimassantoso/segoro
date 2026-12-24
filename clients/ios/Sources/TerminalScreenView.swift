@@ -10,6 +10,9 @@ struct TerminalScreenView: View {
     @AppStorage("segoro_profile_index") private var profileIndex: Int = 0
     @AppStorage("segoro_last_target") private var lastTarget: String = ""
     @AppStorage("segoro_last_port") private var lastPort: Int = 22
+    @AppStorage("segoro_welcome_seen") private var welcomeSeen: Bool = false
+    @State private var openSshOnStart: Bool = false
+    @State private var connectAfterWelcome: Bool = false
 
     @StateObject private var hostStore = HostStore()
     @StateObject private var keyManager = KeychainKeyManager()
@@ -37,6 +40,7 @@ struct TerminalScreenView: View {
                     lastTarget: $lastTarget,
                     lastPort: $lastPort,
                     history: $history,
+                    showSshSheet: $openSshOnStart,
                     onNewTab: openTab,
                     onSelectTab: { activeID = $0 },
                     onCloseTab: closeTab,
@@ -46,6 +50,21 @@ struct TerminalScreenView: View {
             } else {
                 Color.black.ignoresSafeArea()
             }
+        }
+        .fullScreenCover(isPresented: Binding(get: { !welcomeSeen }, set: { welcomeSeen = !$0 }), onDismiss: {
+            if connectAfterWelcome {
+                connectAfterWelcome = false
+                openSshOnStart = true
+            }
+        }) {
+            WelcomeView(
+                onConnect: {
+                    connectAfterWelcome = true
+                    welcomeSeen = true
+                },
+                onOpenTerminal: { welcomeSeen = true }
+            )
+            .preferredColorScheme(.dark)
         }
         .onAppear {
             profileNames = SegoroCoreBridge.profileNames()
@@ -92,28 +111,30 @@ struct TerminalScreenView: View {
         for tab in tabs {
             guard !tab.isSshConnected && !tab.isConnecting,
                   tab.lastAutoReconnect,
+                  !tab.endedByUser,
+                  !tab.loginRefused,
                   tab.reconnectAttempts < 3,
-                  let target = tab.lastSshTarget,
-                  let keyId = tab.lastKeyId,
-                  let meta = keyManager.findMeta(id: keyId),
-                  !meta.requireBiometric,
-                  let privKey = keyManager.loadPrivateKey(id: keyId) else {
+                  let target = tab.lastSshTarget else {
                 continue
             }
+            if let keyId = tab.lastKeyId, keyManager.findMeta(id: keyId)?.requireBiometric != false { continue }
+            let privKey = tab.lastKeyId.flatMap { keyManager.loadPrivateKey(id: $0) }
+            let password = PasswordStore.load(target)
+            guard privKey != nil || password != nil else { continue }
             var jumpHop: JumpHopConfig? = nil
             if let jId = tab.lastJumpHostId, let jHost = hostStore.findById(jId) {
                 if let jKeyId = jHost.keyId, let jMeta = keyManager.findMeta(id: jKeyId), jMeta.requireBiometric {
                     continue
                 }
                 let jKey = jHost.keyId.flatMap { keyManager.loadPrivateKey(id: $0) }
-                jumpHop = JumpHopConfig(target: jHost.target, password: nil, privateKey: jKey)
+                jumpHop = JumpHopConfig(target: jHost.target, password: PasswordStore.load(jHost.target), privateKey: jKey)
             }
             tab.reconnectAttempts += 1
             tab.connectSsh(
                 target: target,
-                password: nil,
+                password: password,
                 privateKey: privKey,
-                keyId: keyId,
+                keyId: tab.lastKeyId,
                 jumpHop: jumpHop,
                 jumpHostId: tab.lastJumpHostId,
                 localForwards: tab.lastLocalForwards,
@@ -192,6 +213,7 @@ struct TerminalTabView: View {
     @Binding var lastTarget: String
     @Binding var lastPort: Int
     @Binding var history: [String]
+    @Binding var showSshSheet: Bool
 
     let onNewTab: () -> Void
     let onSelectTab: (UUID) -> Void
@@ -204,7 +226,6 @@ struct TerminalTabView: View {
     @State private var extendedKeyPage: Bool = false
     @State private var sshInputBuffer: String = TerminalTabView.sshSentinel
 
-    @State private var showSshSheet: Bool = false
     @State private var showKeySheet: Bool = false
     @State private var showThemeSheet: Bool = false
     @State private var showSnippetsSheet: Bool = false
@@ -451,7 +472,8 @@ struct TerminalTabView: View {
         )) { wrapped in
             PasswordPromptSheet(
                 target: wrapped.target,
-                onSubmit: { pw in
+                wasRefused: tab.loginRefused,
+                onSubmit: { pw, save in
                     guard let params = pendingPasswordParams else { return }
                     pendingPasswordParams = nil
                     startSshFlow(params: SshConnectParams(
@@ -460,7 +482,8 @@ struct TerminalTabView: View {
                         keyId: params.keyId,
                         jumpHostId: params.jumpHostId,
                         localForwards: params.localForwards,
-                        autoReconnect: params.autoReconnect
+                        autoReconnect: params.autoReconnect,
+                        savePassword: save
                     ))
                 },
                 onCancel: {
@@ -743,7 +766,7 @@ struct TerminalTabView: View {
     private func startSshFlow(params: SshConnectParams) {
         lastTarget = "\(params.target.user)@\(params.target.host)"
         lastPort = params.target.port
-        tab.savedHostLabel = hostStore.hosts.first { $0.target == params.target }?.label
+        tab.savedHostLabel = hostStore.findByTarget(params.target)?.label
 
         let keyMeta = params.keyId.flatMap { keyManager.findMeta(id: $0) }
         let jumpHost = params.jumpHostId.flatMap { hostStore.findById($0) }
@@ -763,23 +786,54 @@ struct TerminalTabView: View {
 
             let privKey = params.keyId.flatMap { keyManager.loadPrivateKey(id: $0) }
             let jumpHop = jumpHost.map { jh in
-                JumpHopConfig(target: jh.target, password: nil, privateKey: jh.keyId.flatMap { keyManager.loadPrivateKey(id: $0) })
+                JumpHopConfig(target: jh.target, password: PasswordStore.load(jh.target), privateKey: jh.keyId.flatMap { keyManager.loadPrivateKey(id: $0) })
             }
 
-            if privKey != nil || (params.password?.isEmpty == false) {
+            // A refused login may mean the saved password is out of date, so ask again.
+            let saved = tab.loginRefused ? nil : PasswordStore.load(params.target)
+            let typed = params.password.flatMap { $0.isEmpty ? nil : $0 }
+            let password = typed ?? saved
+            if password != nil || (privKey != nil && !tab.loginRefused) {
                 tab.connectSsh(
                     target: params.target,
-                    password: params.password,
-                    privateKey: privKey,
+                    password: password,
+                    privateKey: typed == nil ? privKey : nil,
                     keyId: params.keyId,
                     jumpHop: jumpHop,
                     jumpHostId: params.jumpHostId,
                     localForwards: params.localForwards,
-                    autoReconnect: params.autoReconnect
+                    autoReconnect: params.autoReconnect,
+                    onSuccess: {
+                        if let typed { keepPassword(typed, params: params) }
+                    }
                 )
                 return
             }
             pendingPasswordParams = params
+        }
+    }
+
+    /// The server let us in, so apply the "Save password" choice.
+    private func keepPassword(_ password: String, params: SshConnectParams) {
+        guard params.savePassword else {
+            PasswordStore.delete(params.target)
+            return
+        }
+        // Passwords live with a saved host, which is where they can be seen and removed.
+        if hostStore.findByTarget(params.target) == nil {
+            hostStore.upsert(
+                label: "",
+                user: params.target.user,
+                host: params.target.host,
+                port: params.target.port,
+                keyId: params.keyId,
+                jumpHostId: params.jumpHostId,
+                localForwards: params.localForwards,
+                autoReconnect: params.autoReconnect
+            )
+        }
+        if hostStore.findByTarget(params.target) == nil || !PasswordStore.save(password, for: params.target) {
+            tab.showToast("Could not save the password")
         }
     }
 

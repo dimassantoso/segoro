@@ -1,12 +1,28 @@
-# Segoro
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo/segoro-dark.svg">
+    <img src="docs/logo/segoro-light.svg" alt="Segoro" width="256">
+  </picture>
+</h1>
 
 A minimal terminal built on a zero-dependency Rust VT100/xterm-256color core (`segoro_core`), targeting Android, iOS, and desktop.
+
+## How to Use
+
+<img src="docs/screenshots/how-to-use.gif" alt="Connecting to a server, saving the password, duplicating and renaming a tab, and selecting text in Segoro" width="300">
+
+1. Open Segoro and tap **Connect to a server**, or tap **SSH** at any time.
+2. Enter `user@host`, check the server's key, and tick **Save password** if you want it remembered.
+3. Tap the terminal and type. Press and hold text to copy it.
+4. Press and hold a tab, or the title at the top, to rename, duplicate or close it.
+
+The recording shows the Android app with a demo server. The iOS app works the same way.
 
 ## Clients
 
 | Platform | Artifact | Capabilities |
 | --- | --- | --- |
-| **Android** (API 26+, `arm64-v8a`) | `segoro-terminal-<version>.apk` | Full-screen `#000000` VT100 canvas, direct keyboard input, local `/system/bin/sh`, interactive SSH (Ed25519 / RSA-SHA2, password & PEM/OpenSSH key auth, TOFU `known_hosts`), touch keybar (`ESC`, `TAB`, sticky `CTRL`, `^C`, arrows), swipe scrollback, text selection, tappable links, multiple tabs (each with its own shell or SSH session, named automatically, with rename and duplicate), background SSH keep-alive, Rust autocomplete & safety guard. |
+| **Android** (API 26+, `arm64-v8a`) | `segoro-terminal-<version>.apk` | Full-screen `#000000` VT100 canvas, direct keyboard input, local `/system/bin/sh`, interactive SSH (Ed25519 / RSA-SHA2, password & PEM/OpenSSH key auth, TOFU `known_hosts`), touch keybar (`ESC`, `TAB`, sticky `CTRL`, `^C`, arrows), swipe scrollback, text selection, tappable links, multiple tabs (each with its own shell or SSH session, named automatically, with rename and duplicate), optional saved passwords, background SSH that lets the phone sleep and reconnects after a drop, Rust autocomplete & safety guard. |
 | **iOS** (iOS 16+) | `Segoro-ios-unsigned-<version>.ipa`, `SegoroCore-<version>.xcframework.zip` | SwiftUI terminal shell linked against `SegoroCore.xcframework` with Rust VT100 buffer, multiple tabs (named automatically, with rename and duplicate), text selection, tappable links, autocomplete, and safety guard. Unsigned `.ipa` for sideloading via AltStore, SideStore, or Sideloadly (or build and sign with Xcode). |
 | **Desktop** (macOS / Linux) | `segoro-terminal` | Lightweight `eframe`/`winit` terminal with native Unix PTY (`openpty`), profiles, and SSH launcher. |
 
@@ -59,7 +75,8 @@ You can also download the `.apk` directly on your phone and tap it to install.
     ├── MOBILE_INSTALL.md             # Local Android & iOS install guide
     ├── RELEASING.md                  # Signing key, test builds and runners
     ├── SELF_HOSTED_VPS.md            # Self-hosted VPS Docker build guide & specs
-    └── screenshots/                  # Desktop and mobile preview screenshots
+    ├── logo/                         # Logo and icon (SVG)
+    └── screenshots/                  # Screenshots and the how-to-use GIF
 ```
 
 ## Building from Source
@@ -114,5 +131,5 @@ git push origin v0.0.2
 ## Security Notes
 
 - **SSH host verification:** Android uses Trust On First Use (`StrictHostKeyChecking=ask`) backed by an app-private `known_hosts` file and warns if a host key changes.
-- **No stored secrets:** Only the last `user@host` and port are remembered locally; passwords and private keys are never written to preferences or logs and key buffers are cleared after connect.
+- **Saved passwords are your choice:** A password is stored only if you tick **Save password**, and only after the server accepts it. Android encrypts it with a key in the Android Keystore, and iOS keeps it in the Keychain on that device. It is only ever sent to the `user@host:port` it was saved for, and is deleted with the host. Passwords and private keys are never written to preferences or logs.
 - **Transport & integrity:** Android sets `usesCleartextTraffic="false"` and `allowBackup="false"`. Every GitHub Release includes `SHA256SUMS.txt`.

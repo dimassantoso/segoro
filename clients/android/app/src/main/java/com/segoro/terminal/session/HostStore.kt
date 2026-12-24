@@ -31,7 +31,7 @@ data class SavedHost(
 
 /**
  * Stores SSH host bookmarks in app-private SharedPreferences.
- * Never persists passwords, passphrases, or private key bytes.
+ * Passwords the user chose to save are kept apart, encrypted, in [passwords].
  */
 class HostStore(context: Context) {
     companion object {
@@ -73,6 +73,7 @@ class HostStore(context: Context) {
     }
 
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    val passwords = PasswordStore(context)
 
     fun list(): List<SavedHost> {
         val raw = prefs.getString(KEY_HOSTS_JSON, null) ?: return emptyList()
@@ -108,6 +109,8 @@ class HostStore(context: Context) {
         }
         return out
     }
+
+    fun findByTarget(target: SshTarget): SavedHost? = list().firstOrNull { it.toTarget() == target }
 
     fun findById(id: String): SavedHost? = list().firstOrNull { it.id == id }
 
@@ -253,5 +256,6 @@ class HostStore(context: Context) {
             arr.put(obj)
         }
         prefs.edit().putString(KEY_HOSTS_JSON, arr.toString()).apply()
+        passwords.retainOnly(hosts.map { it.toTarget() })
     }
 }

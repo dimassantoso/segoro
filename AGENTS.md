@@ -17,6 +17,8 @@ description: Segoro project architecture, mobile terminal UX, Rust core invarian
 ## 3. Android SSH & Security Invariants
 - Use `com.github.mwiede:jsch` + `org.bouncycastle:bcprov-jdk18on` for modern OpenSSH (Ed25519 / RSA-SHA2). Keep `META-INF/versions/*/OSGI-INF/MANIFEST.MF` and `META-INF/versions/*/module-info.class` excluded in Gradle `packaging.resources.excludes`.
 - Always enforce TOFU host-key verification (`StrictHostKeyChecking=ask`) backed by app-private `known_hosts`.
+- Save a password only when the user ticks **Save password**, and only through `PasswordStore` (Android Keystore encrypted file, iOS Keychain).
+- Background SSH must not hold a lasting wake lock or Wi-Fi lock. `SshKeepAliveService` wakes the phone briefly by alarm instead.
 - Never persist passwords or private keys in `SharedPreferences` or logs; zero out key/password byte arrays in `finally` blocks. Keep `allowBackup="false"` and `usesCleartextTraffic="false"`.
 
 ## 4. Self-Hosted Build & Release Rules

@@ -61,6 +61,15 @@ object SessionRegistry : TabEventCallback {
         }
     }
 
+    /** Tells every session whether the app is on screen, so hidden ones use the radio less. */
+    fun setInBackground(background: Boolean) {
+        synchronized(tabs) { ArrayList(tabs) }.forEach { it.sessionManager.setInBackground(background) }
+    }
+
+    fun pingAllSsh() {
+        synchronized(tabs) { ArrayList(tabs) }.forEach { it.sessionManager.pingSsh() }
+    }
+
     fun disconnectAllSsh() {
         val copy: List<TerminalTab>
         synchronized(tabs) {
@@ -100,5 +109,9 @@ object SessionRegistry : TabEventCallback {
 
     override fun onTabPromptSecret(tab: TerminalTab, title: String, prompt: String): String? {
         return uiCallback?.onTabPromptSecret(tab, title, prompt)
+    }
+
+    override fun onTabPromptPassword(tab: TerminalTab, target: SshTarget): String? {
+        return uiCallback?.onTabPromptPassword(tab, target)
     }
 }

@@ -1,5 +1,6 @@
 package com.segoro.terminal
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,16 +9,17 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import com.segoro.terminal.session.SessionRegistry
 
 /**
- * Foreground service that runs while SSH sessions are open or connecting, holding both a
- * partial CPU wake lock and a low-latency Wi-Fi lock so Android keeps SSH sockets alive
- * when the app is backgrounded or the screen turns off.
+ * Foreground service that runs while SSH sessions are open or connecting, so Android keeps
+ * the process and its sockets when the app is backgrounded or the screen turns off.
+ * It holds no lasting wake or Wi-Fi lock: the phone may sleep, incoming data wakes it, and
+ * an alarm wakes it briefly now and then so routers do not forget an idle connection.
  * Preserves `com.segoro.terminal.SshKeepAliveService` component identity for clean APK upgrades.
  */
 class SshKeepAliveService : Service() {
@@ -26,6 +28,9 @@ class SshKeepAliveService : Service() {
         private const val NOTIFICATION_ID = 1
         private const val EXTRA_COUNT = "count"
         private const val ACTION_DISCONNECT_ALL = "com.segoro.terminal.ACTION_DISCONNECT_ALL"
+        private const val ACTION_KEEP_ALIVE = "com.segoro.terminal.ACTION_KEEP_ALIVE"
+        private const val KEEP_ALIVE_EVERY_MS = 4 * 60_000L
+        private const val KEEP_ALIVE_AWAKE_MS = 3_000L
 
         /** Match the service lifecycle to the number of open or connecting SSH sessions. */
         fun update(context: Context, sessionCount: Int) {
@@ -44,18 +49,22 @@ class SshKeepAliveService : Service() {
         }
     }
 
-    private var wakeLock: PowerManager.WakeLock? = null
-    private var wifiLock: WifiManager.WifiLock? = null
-
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_DISCONNECT_ALL) {
             SessionRegistry.disconnectAllSsh()
-            releaseLocks()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
+        }
+
+        if (intent?.action == ACTION_KEEP_ALIVE) {
+            if (SessionRegistry.activeSshCount() <= 0) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            sendKeepAlive()
         }
 
         val count = (intent?.getIntExtra(EXTRA_COUNT, -1) ?: -1).let {
@@ -74,13 +83,13 @@ class SshKeepAliveService : Service() {
             return START_NOT_STICKY
         }
 
-        acquireLocks()
-        return START_STICKY
+        scheduleKeepAlive()
+        // Sessions die with the process, so there is nothing to restart for.
+        return START_NOT_STICKY
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         if (SessionRegistry.activeSshCount() <= 0) {
-            releaseLocks()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -88,44 +97,31 @@ class SshKeepAliveService : Service() {
     }
 
     override fun onDestroy() {
-        releaseLocks()
+        getSystemService(AlarmManager::class.java)?.cancel(keepAliveIntent())
         super.onDestroy()
     }
 
-    private fun acquireLocks() {
-        if (wakeLock == null) {
-            runCatching {
-                wakeLock = getSystemService(PowerManager::class.java)
-                    ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "segoro:ssh")
-                    ?.apply {
-                        setReferenceCounted(false)
-                        acquire()
-                    }
-            }
-        }
-        if (wifiLock == null) {
-            runCatching {
-                val wifiMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-                } else {
-                    @Suppress("DEPRECATION")
-                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
-                }
-                wifiLock = applicationContext.getSystemService(WifiManager::class.java)
-                    ?.createWifiLock(wifiMode, "segoro:ssh-wifi")
-                    ?.apply {
-                        setReferenceCounted(false)
-                        acquire()
-                    }
-            }
-        }
+    private fun keepAliveIntent(): PendingIntent = PendingIntent.getService(
+        this, 2, Intent(this, SshKeepAliveService::class.java).setAction(ACTION_KEEP_ALIVE),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+    )
+
+    private fun scheduleKeepAlive() {
+        getSystemService(AlarmManager::class.java)?.setAndAllowWhileIdle(
+            AlarmManager.ELAPSED_REALTIME_WAKEUP,
+            SystemClock.elapsedRealtime() + KEEP_ALIVE_EVERY_MS,
+            keepAliveIntent()
+        )
     }
 
-    private fun releaseLocks() {
-        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
-        wakeLock = null
-        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
-        wifiLock = null
+    /** Sends one small packet per session. The lock lets go by itself after a few seconds. */
+    private fun sendKeepAlive() {
+        runCatching {
+            getSystemService(PowerManager::class.java)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "segoro:keepalive")
+                ?.acquire(KEEP_ALIVE_AWAKE_MS)
+        }
+        SessionRegistry.pingAllSsh()
     }
 
     private fun buildNotification(count: Int): Notification {

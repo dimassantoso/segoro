@@ -174,7 +174,8 @@ struct SavedHost: Codable, Identifiable, Equatable {
     var subtitle: String { target.display }
 }
 
-/// Persists SSH host bookmarks in UserDefaults. Never stores passwords or private keys.
+/// Persists SSH host bookmarks in UserDefaults. Passwords the user chose to save are kept
+/// apart, in the Keychain, by `PasswordStore`.
 final class HostStore: ObservableObject {
     private static let storageKey = "segoro_saved_hosts_v1"
     private static let maxHosts = 200
@@ -187,8 +188,13 @@ final class HostStore: ObservableObject {
     }
 
     func reload() {
-        guard let data = UserDefaults.standard.data(forKey: Self.storageKey),
-              let decoded = try? JSONDecoder().decode([SavedHost].self, from: data) else {
+        guard let data = UserDefaults.standard.data(forKey: Self.storageKey) else {
+            hosts = []
+            // The Keychain outlives an uninstall, so clear what an earlier install left behind.
+            PasswordStore.retainOnly([])
+            return
+        }
+        guard let decoded = try? JSONDecoder().decode([SavedHost].self, from: data) else {
             hosts = []
             return
         }
@@ -196,6 +202,10 @@ final class HostStore: ObservableObject {
             if case .success = SshTarget.validate(user: $0.user, host: $0.host, port: $0.port) { return true }
             return false
         }
+    }
+
+    func findByTarget(_ target: SshTarget) -> SavedHost? {
+        hosts.first { $0.target == target }
     }
 
     func findById(_ id: String) -> SavedHost? {
@@ -330,5 +340,6 @@ final class HostStore: ObservableObject {
         if let data = try? JSONEncoder().encode(items) {
             UserDefaults.standard.set(data, forKey: Self.storageKey)
         }
+        PasswordStore.retainOnly(items.map(\.target))
     }
 }

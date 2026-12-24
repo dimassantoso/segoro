@@ -23,6 +23,7 @@ import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams
 import android.widget.EditText
 import android.widget.HorizontalScrollView
@@ -47,6 +48,7 @@ import com.segoro.terminal.session.TabEventCallback
 import com.segoro.terminal.session.TabNames
 import com.segoro.terminal.session.TerminalSessionManager
 import com.segoro.terminal.session.TerminalTab
+import com.segoro.terminal.session.TypedPassword
 import com.segoro.terminal.ui.SftpDialog
 import com.segoro.terminal.ui.SshConnectRequest
 import com.segoro.terminal.ui.SshDialogs
@@ -54,6 +56,7 @@ import com.segoro.terminal.ui.TabDialogs
 import com.segoro.terminal.ui.TerminalCanvasView
 import com.segoro.terminal.ui.TerminalInputListener
 import com.segoro.terminal.ui.TerminalTheme
+import com.segoro.terminal.ui.WelcomeView
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
@@ -70,8 +73,10 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         private const val KEY_LAST_PORT = "last_ssh_port"
         private const val KEY_FONT_SIZE_SP = "font_size_sp"
         private const val KEY_PROFILE_INDEX = "profile_index"
+        private const val KEY_WELCOME_SEEN = "welcome_seen"
         private const val MAX_HISTORY = 100
         private const val MAX_AUTO_RECONNECT_ATTEMPTS = 3
+        private val RECONNECT_DELAYS_MS = listOf(2_000L, 10_000L, 30_000L)
         private const val TAB_NAME_DELAY_MS = 400L
 
         private const val REQ_SFTP_DOWNLOAD = 101
@@ -122,6 +127,8 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
     private lateinit var suggestScroll: HorizontalScrollView
     private lateinit var suggestRow: LinearLayout
     private lateinit var keyBar: LinearLayout
+    private var welcomeView: WelcomeView? = null
+    @Volatile private var onScreen = false
     private var ctrlKeyView: TextView? = null
     private var altKeyView: TextView? = null
 
@@ -314,11 +321,54 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             openTab()
         }
 
-        networkMonitor = NetworkMonitor(this) { handleNetworkRestored() }
+        networkMonitor = NetworkMonitor(this) { retryDroppedTabs() }
         networkMonitor.start()
         updateKeepAlive()
 
-        terminalView.post { terminalView.focusAndShowKeyboard() }
+        if (prefs.getBoolean(KEY_WELCOME_SEEN, false)) {
+            terminalView.post { terminalView.focusAndShowKeyboard() }
+        } else {
+            showWelcome()
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        onScreen = true
+        SessionRegistry.setInBackground(false)
+        // Nothing is drawn while hidden, so catch up now.
+        scheduleRender()
+        scheduleTitleRefresh()
+        retryDroppedTabs()
+    }
+
+    override fun onStop() {
+        onScreen = false
+        SessionRegistry.setInBackground(true)
+        super.onStop()
+    }
+
+    // --- First-Run Welcome ---
+
+    private fun showWelcome() {
+        val view = WelcomeView(
+            context = this,
+            onConnect = {
+                closeWelcome()
+                showSshDialog()
+            },
+            onOpenTerminal = { closeWelcome() }
+        )
+        welcomeView = view
+        addContentView(view, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+    }
+
+    private fun closeWelcome() {
+        val view = welcomeView ?: return
+        welcomeView = null
+        (view.parent as? ViewGroup)?.removeView(view)
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_WELCOME_SEEN, true).apply()
+        terminalView.focusAndShowKeyboard()
     }
 
     // --- Find Bar ---
@@ -482,7 +532,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
 
     /** Picks up titles set by programs in tabs that are not on screen. */
     private fun scheduleTitleRefresh() {
-        if (!titlesPending.compareAndSet(false, true)) return
+        if (!onScreen || !titlesPending.compareAndSet(false, true)) return
         terminalView.postDelayed({
             titlesPending.set(false)
             var changed = false
@@ -618,8 +668,9 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
     }
 
     private fun scheduleRender() {
-        if (!renderPending.compareAndSet(false, true)) return
-        runOnUiThread {
+        if (!onScreen || !renderPending.compareAndSet(false, true)) return
+        // At most once per display frame, however fast output arrives.
+        terminalView.postOnAnimation {
             renderPending.set(false)
             activeTab.takeClipboard()?.let { oscText ->
                 onCopyText(oscText)
@@ -1267,8 +1318,13 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
     }
 
     private fun launchConnect(req: SshConnectRequest, jumpHost: com.segoro.terminal.session.SavedHost?) {
+        activeTab.typedPasswords.clear()
+        if (activeTab.lastSshTarget != req.target) activeTab.sessionManager.forgetDrop()
+        if (req.password != null) {
+            activeTab.typedPasswords[req.target] = TypedPassword(req.password, req.savePassword)
+        }
         activeTab.lastSshTarget = req.target
-        activeTab.savedHostLabel = hostStore.list().firstOrNull { it.toTarget() == req.target }?.label
+        activeTab.savedHostLabel = hostStore.findByTarget(req.target)?.label
         activeTab.lastKeyId = req.keyId
         activeTab.lastJumpHostId = req.jumpHostId
         activeTab.lastLocalForwards = req.localForwards
@@ -1281,12 +1337,12 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
 
         val jumpHop = jumpHost?.let { jh ->
             val jumpKey = jh.keyId?.let { keyStore.decryptKeyBytes(it) }
-            JumpHopConfig(jh.toTarget(), privateKeyBytes = jumpKey, password = null)
+            JumpHopConfig(jh.toTarget(), privateKeyBytes = jumpKey, password = hostStore.passwords.load(jh.toTarget()))
         }
 
         sessionManager.connectSsh(
             target = req.target,
-            initialPassword = req.password,
+            initialPassword = req.password ?: hostStore.passwords.load(req.target),
             privateKeyPem = if (decryptedKey == null) req.inlineKey else null,
             privateKeyBytes = decryptedKey,
             jumpHop = jumpHop,
@@ -1316,31 +1372,52 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         )
     }
 
-    private fun handleNetworkRestored() {
-        for (tab in tabs) {
-            if (tab.isClosed || tab.sessionManager.isSshActive) continue
-            val target = tab.lastSshTarget ?: continue
-            if (!tab.lastAutoReconnect || tab.reconnectAttempts >= MAX_AUTO_RECONNECT_ATTEMPTS) continue
-            val keyId = tab.lastKeyId ?: continue
-            val keyMeta = keyStore.findMeta(keyId) ?: continue
-            if (keyMeta.requireBiometric) continue
-            val jumpHost = tab.lastJumpHostId?.let { hostStore.findById(it) }
-            val jumpKeyMeta = jumpHost?.keyId?.let { keyStore.findMeta(it) }
-            if (jumpKeyMeta?.requireBiometric == true) continue
+    /** The network or the screen came back, so earlier failed attempts no longer count. */
+    private fun retryDroppedTabs() {
+        for (tab in tabs) tab.reconnectAttempts = 0
+        reconnectDroppedTabs()
+    }
 
-            tab.reconnectAttempts += 1
-            val decryptedKey = keyStore.decryptKeyBytes(keyId) ?: continue
-            val jumpHop = jumpHost?.let { jh ->
-                JumpHopConfig(jh.toTarget(), privateKeyBytes = jh.keyId?.let { keyStore.decryptKeyBytes(it) }, password = null)
-            }
-            tab.sessionManager.connectSsh(
-                target = target,
-                privateKeyBytes = decryptedKey,
-                jumpHop = jumpHop,
-                localForwards = tab.lastLocalForwards
-            )
-        }
+    /** Reconnects tabs whose connection broke, if that needs no answer from the user. */
+    private fun reconnectDroppedTabs() {
+        for (tab in ArrayList(tabs)) reconnectDropped(tab)
         updateKeepAlive()
+    }
+
+    private fun reconnectDropped(tab: TerminalTab) {
+        if (tab.isClosed || tab.sessionManager.isSshActive || !tab.sessionManager.wasDropped) return
+        if (!tab.lastAutoReconnect || tab.reconnectAttempts >= MAX_AUTO_RECONNECT_ATTEMPTS) return
+        val target = tab.lastSshTarget ?: return
+        val jumpHost = tab.lastJumpHostId?.let { hostStore.findById(it) }
+        val keyIds = listOfNotNull(tab.lastKeyId, jumpHost?.keyId)
+        if (keyIds.any { keyStore.findMeta(it)?.requireBiometric != false }) return
+        val password = hostStore.passwords.load(target)
+        val key = tab.lastKeyId?.let { keyStore.decryptKeyBytes(it) }
+        if (key == null && password == null) return
+
+        tab.reconnectAttempts += 1
+        tab.sessionManager.connectSsh(
+            target = target,
+            initialPassword = password,
+            privateKeyBytes = key,
+            jumpHop = jumpHost?.let { jh ->
+                JumpHopConfig(
+                    jh.toTarget(),
+                    privateKeyBytes = jh.keyId?.let { keyStore.decryptKeyBytes(it) },
+                    password = hostStore.passwords.load(jh.toTarget())
+                )
+            },
+            localForwards = tab.lastLocalForwards
+        )
+    }
+
+    private fun scheduleReconnect(tab: TerminalTab) {
+        if (!tab.sessionManager.wasDropped) return
+        val delay = RECONNECT_DELAYS_MS.getOrNull(tab.reconnectAttempts) ?: return
+        terminalView.postDelayed({
+            reconnectDropped(tab)
+            updateKeepAlive()
+        }, delay)
     }
 
     private fun updateKeepAlive() {
@@ -1388,10 +1465,12 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
 
     override fun onTabLocalCommandFinished(tab: TerminalTab) {
         runOnUiThread {
+            tab.typedPasswords.clear()
             if (!tab.isClosed) {
                 if (::activeTab.isInitialized && tab === activeTab) scheduleRender()
                 refreshChrome()
                 updateKeepAlive()
+                scheduleReconnect(tab)
             }
         }
     }
@@ -1401,6 +1480,9 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             if (tab.isClosed) return@runOnUiThread
             if (connectedSshLabel != null) {
                 tab.reconnectAttempts = 0
+                keepAcceptedPasswords(tab)
+            } else {
+                scheduleReconnect(tab)
             }
             refreshChrome()
             updateKeepAlive()
@@ -1415,6 +1497,44 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         }
     }
 
+    /** The server let us in, so apply the "Save password" choice for each password typed. */
+    private fun keepAcceptedPasswords(tab: TerminalTab) {
+        for ((target, typed) in tab.typedPasswords) {
+            if (!typed.save) {
+                hostStore.passwords.delete(target)
+                continue
+            }
+            // Passwords live with a saved host, which is where they can be seen and removed.
+            if (hostStore.findByTarget(target) == null) {
+                hostStore.upsert(
+                    label = "",
+                    user = target.user,
+                    host = target.host,
+                    port = target.port,
+                    keyId = tab.lastKeyId,
+                    jumpHostId = tab.lastJumpHostId,
+                    localForwards = tab.lastLocalForwards,
+                    autoReconnect = tab.lastAutoReconnect
+                )
+            }
+            if (hostStore.findByTarget(target) == null || !hostStore.passwords.save(target, typed.value)) {
+                Toast.makeText(this, "Could not save the password", Toast.LENGTH_SHORT).show()
+            }
+        }
+        tab.typedPasswords.clear()
+    }
+
+    override fun onTabPromptPassword(tab: TerminalTab, target: SshTarget): String? {
+        val hadSaved = hostStore.passwords.has(target)
+        val question = "Password for ${target.display()}"
+        val message = if (hadSaved) "The saved password did not work.\n$question" else question
+        val typed = SshDialogs.promptPasswordBlocking(
+            this, { tab.isClosed || isFinishing || isDestroyed }, message, saveChecked = hadSaved
+        ) ?: return null
+        runOnUiThread { tab.typedPasswords[target] = typed }
+        return typed.value
+    }
+
     override fun onTabConfirmHostKey(tab: TerminalTab, message: String): Boolean =
         SshDialogs.confirmHostKeyBlocking(this, { tab.isClosed || isFinishing || isDestroyed }, message)
 
@@ -1423,6 +1543,10 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (welcomeView != null) {
+            closeWelcome()
+            return
+        }
         if (findBar.visibility == View.VISIBLE) {
             closeFindBar()
             return
