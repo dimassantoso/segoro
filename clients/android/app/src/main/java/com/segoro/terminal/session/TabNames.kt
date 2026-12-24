@@ -17,7 +17,7 @@ object TabNames {
     fun custom(raw: String): String? = clean(raw).take(MAX_CUSTOM_LEN).trim().ifEmpty { null }
 
     fun ssh(savedLabel: String?, target: SshTarget, title: String?): String {
-        val saved = savedLabel?.takeIf { it.isNotBlank() }
+        val saved = savedLabel?.takeIf { it.isNotBlank() && it != target.display() }
         val cleaned = clean(title.orEmpty())
         if (cleaned.isEmpty() || cleaned == UNSET_TITLE) return saved ?: target.display()
         val dir = PROMPT_TITLE.find(cleaned)?.groupValues?.get(1) ?: return cleaned

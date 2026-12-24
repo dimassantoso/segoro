@@ -155,6 +155,7 @@ actor SshSessionManager {
         onConfirmHostKey: @escaping @Sendable (_ title: String, _ message: String) async -> Bool,
         onBytes: @escaping @Sendable ([UInt8]) -> Void,
         onConnected: @escaping @Sendable (String) -> Void,
+        onLoginRefused: @escaping @Sendable () -> Void,
         onDisconnected: @escaping @Sendable (String) -> Void
     ) async {
         await disconnect(silent: true)
@@ -275,6 +276,11 @@ actor SshSessionManager {
                     endMessage = "[ssh] Connection to \(target.display) lost: \(error.localizedDescription)"
                 } else {
                     endMessage = "[ssh] Connection failed: \(error.localizedDescription)"
+                    // Citadel reports a refused login as `allAuthenticationOptionsFailed`.
+                    if String(describing: error).contains("uthentication"), await self.isCurrent(gen) {
+                        endMessage = "[ssh] Login refused. Tap Retry to enter the password again."
+                        onLoginRefused()
+                    }
                 }
             }
 

@@ -15,7 +15,9 @@ enum TabNames {
     }
 
     static func ssh(savedLabel: String?, target: SshTarget, title: String?) -> String {
-        let saved = savedLabel.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
+        let saved = savedLabel.flatMap {
+            $0.trimmingCharacters(in: .whitespaces).isEmpty || $0 == target.display ? nil : $0
+        }
         let cleaned = clean(title ?? "")
         if cleaned.isEmpty || cleaned == unsetTitle { return saved ?? target.display }
         guard let dir = promptDirectory(cleaned) else { return cleaned }

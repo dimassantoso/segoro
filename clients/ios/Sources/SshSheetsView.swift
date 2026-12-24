@@ -8,6 +8,7 @@ struct SshConnectParams {
     let jumpHostId: String?
     let localForwards: [LocalForward]
     let autoReconnect: Bool
+    var savePassword: Bool = false
 }
 
 /// Saved hosts + Quick Connect sheet for iOS SSH with Jump Host, -L tunnels, and config import.
@@ -31,6 +32,7 @@ struct SshConnectSheet: View {
     @State private var selectedKeyId: String = ""
     @State private var selectedJumpHostId: String = ""
     @State private var passwordInput: String = ""
+    @State private var savePassword: Bool = false
     @State private var errorMessage: String?
 
     var body: some View {
@@ -94,6 +96,11 @@ struct SshConnectSheet: View {
                                 } label: {
                                     Text("Delete")
                                 }
+                                if PasswordStore.has(host.target) {
+                                    Button("Forget password") {
+                                        PasswordStore.delete(host.target)
+                                    }
+                                }
                             }
                         }
                     }
@@ -131,14 +138,17 @@ struct SshConnectSheet: View {
                         .autocorrectionDisabled(true)
 
                     if selectedKeyId.isEmpty {
-                        SecureField("Password (never saved)", text: $passwordInput)
+                        SecureField("Password (optional)", text: $passwordInput)
                             .font(.system(size: 14, design: .monospaced))
+
+                        Toggle("Save password in Keychain", isOn: $savePassword)
+                            .font(.system(size: 13))
                     }
 
                     TextField("Bookmark label (optional)", text: $bookmarkLabel)
                         .font(.system(size: 14))
 
-                    Toggle("Save host (no password stored)", isOn: $saveHost)
+                    Toggle("Save host", isOn: $saveHost)
                         .font(.system(size: 13))
 
                     Toggle("Auto-reconnect on network recovery", isOn: $autoReconnect)
@@ -234,7 +244,8 @@ struct SshConnectSheet: View {
                     keyId: chosenKeyId,
                     jumpHostId: chosenJumpId,
                     localForwards: parsedForwards,
-                    autoReconnect: autoReconnect
+                    autoReconnect: autoReconnect,
+                    savePassword: savePassword
                 )
             )
         }
@@ -383,10 +394,13 @@ struct KeyManagerSheet: View {
 /// Password prompt sheet when connecting via CLI (`ssh user@host`) or a saved host without a key.
 struct PasswordPromptSheet: View {
     let target: SshTarget
-    let onSubmit: (String) -> Void
+    /// The password we had was refused, so say why we ask again.
+    let wasRefused: Bool
+    let onSubmit: (_ password: String, _ save: Bool) -> Void
     let onCancel: () -> Void
 
     @State private var password: String = ""
+    @State private var save: Bool = false
 
     var body: some View {
         NavigationStack {
@@ -394,16 +408,24 @@ struct PasswordPromptSheet: View {
                 Section("Authenticate to \(target.display)") {
                     SecureField("SSH Password", text: $password)
                         .font(.system(size: 14, design: .monospaced))
+                    Toggle("Save password in Keychain", isOn: $save)
+                        .font(.system(size: 13))
+                    if wasRefused {
+                        Text("The last password did not work.")
+                            .font(.system(size: 12))
+                            .foregroundColor(Color(red: 229/255, green: 86/255, blue: 111/255))
+                    }
                 }
                 Section {
                     Button("Connect") {
                         let pw = password
                         password = ""
-                        onSubmit(pw)
+                        onSubmit(pw, save)
                     }
                     .foregroundColor(Color(red: 88/255, green: 166/255, blue: 255/255))
                 }
             }
+            .onAppear { save = PasswordStore.has(target) }
             .navigationTitle("SSH Password")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

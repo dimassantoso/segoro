@@ -27,6 +27,10 @@ final class TerminalTab: ObservableObject, Identifiable {
     @Published var savedHostLabel: String?
     /// Connection a duplicated tab starts once it is on screen.
     var pendingConnect: SshConnectParams?
+    /// The server refused the last login, so ask for the password instead of using a saved one.
+    var loginRefused = false
+    /// The user tapped Disconnect, so do not reconnect by ourselves.
+    private(set) var endedByUser = false
     @Published var isConnecting = false
     @Published var lastSshTarget: SshTarget?
     @Published var lastKeyId: String?
@@ -171,9 +175,12 @@ final class TerminalTab: ObservableObject, Identifiable {
         jumpHop: JumpHopConfig? = nil,
         jumpHostId: String? = nil,
         localForwards: [LocalForward] = [],
-        autoReconnect: Bool = true
+        autoReconnect: Bool = true,
+        onSuccess: (() -> Void)? = nil
     ) {
         guard !isConnecting else { return }
+        endedByUser = false
+        loginRefused = false
         lastSshTarget = target
         lastKeyId = keyId
         lastJumpHostId = jumpHostId
@@ -221,6 +228,12 @@ final class TerminalTab: ObservableObject, Identifiable {
                         self.sshLabel = label
                         self.scrollBack = 0
                         self.syncView()
+                        onSuccess?()
+                    }
+                },
+                onLoginRefused: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.loginRefused = true
                     }
                 },
                 onDisconnected: { [weak self] reason in
@@ -247,6 +260,7 @@ final class TerminalTab: ObservableObject, Identifiable {
     }
 
     func disconnectSsh() {
+        endedByUser = true
         Task {
             await sshManager.disconnect()
         }
