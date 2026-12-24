@@ -68,11 +68,7 @@ object FrameParser {
         val appCursorKeys = (modeFlags and 1) != 0
         val bracketedPaste = (modeFlags and 2) != 0
         val bellCount = headerParts.getOrNull(10)?.toLongOrNull() ?: 0L
-        val title = headerParts.getOrNull(11)?.takeIf { it.isNotEmpty() }?.let { b64 ->
-            runCatching {
-                String(Base64.decode(b64, Base64.DEFAULT), StandardCharsets.UTF_8)
-            }.getOrDefault("")
-        } ?: ""
+        val title = decodeTitle(headerParts)
 
         val lines = ArrayList<List<RenderRun>>(rows)
         var pos = firstNl + 1
@@ -93,6 +89,17 @@ object FrameParser {
             appCursorKeys, bracketedPaste, bellCount, title, lines
         )
     }
+
+    /** Reads only the terminal title, for tabs that are not on screen. */
+    fun parseTitle(encoded: String): String =
+        decodeTitle(encoded.substringBefore('\n').split(','))
+
+    private fun decodeTitle(headerParts: List<String>): String =
+        headerParts.getOrNull(11)?.takeIf { it.isNotEmpty() }?.let { b64 ->
+            runCatching {
+                String(Base64.decode(b64, Base64.DEFAULT), StandardCharsets.UTF_8)
+            }.getOrDefault("")
+        } ?: ""
 
     fun parseSearchHits(json: String?): List<SearchHit> {
         if (json.isNullOrEmpty()) return emptyList()

@@ -21,6 +21,12 @@ final class TerminalTab: ObservableObject, Identifiable {
 
     @Published var sshLabel: String?
     @Published var remoteTitle: String?
+
+    /// Name the user gave this tab. Nil while it is named automatically.
+    @Published var customName: String?
+    @Published var savedHostLabel: String?
+    /// Connection a duplicated tab starts once it is on screen.
+    var pendingConnect: SshConnectParams?
     @Published var isConnecting = false
     @Published var lastSshTarget: SshTarget?
     @Published var lastKeyId: String?
@@ -42,6 +48,13 @@ final class TerminalTab: ObservableObject, Identifiable {
     private var renderScheduled = false
 
     var isSshConnected: Bool { sshLabel != nil }
+
+    var autoName: String {
+        guard let target = lastSshTarget else { return "sh" }
+        return TabNames.ssh(savedLabel: savedHostLabel, target: target, title: isSshConnected ? remoteTitle : nil)
+    }
+
+    var name: String { customName ?? autoName }
 
     init(cols: Int = 52, rows: Int = 24, profileIndex: Int = 0) {
         self.cols = cols
@@ -171,6 +184,8 @@ final class TerminalTab: ObservableObject, Identifiable {
         suggestions = []
         safetyWarning = nil
         resetScroll()
+        // Forget the title of whatever ran in this tab before.
+        bridge.feed("\u{1B}]2;zsh\u{07}")
         bridge.feed("\r\n[ssh] Connecting to \(target.display)...\r\n")
         syncView()
 

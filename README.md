@@ -6,8 +6,8 @@ A minimal terminal built on a zero-dependency Rust VT100/xterm-256color core (`s
 
 | Platform | Artifact | Capabilities |
 | --- | --- | --- |
-| **Android** (API 26+, `arm64-v8a`) | `segoro-terminal-<version>.apk` | Full-screen `#000000` VT100 canvas, direct keyboard input, local `/system/bin/sh`, interactive SSH (Ed25519 / RSA-SHA2, password & PEM/OpenSSH key auth, TOFU `known_hosts`), touch keybar (`ESC`, `TAB`, sticky `CTRL`, `^C`, arrows), swipe scrollback, text selection, tappable links, multiple tabs (each with its own shell or SSH session), background SSH keep-alive, Rust autocomplete & safety guard. |
-| **iOS** (iOS 16+) | `Segoro-ios-unsigned-<version>.ipa`, `SegoroCore-<version>.xcframework.zip` | SwiftUI terminal shell linked against `SegoroCore.xcframework` with Rust VT100 buffer, multiple tabs, text selection, tappable links, autocomplete, and safety guard. Unsigned `.ipa` for sideloading via AltStore, SideStore, or Sideloadly (or build and sign with Xcode). |
+| **Android** (API 26+, `arm64-v8a`) | `segoro-terminal-<version>.apk` | Full-screen `#000000` VT100 canvas, direct keyboard input, local `/system/bin/sh`, interactive SSH (Ed25519 / RSA-SHA2, password & PEM/OpenSSH key auth, TOFU `known_hosts`), touch keybar (`ESC`, `TAB`, sticky `CTRL`, `^C`, arrows), swipe scrollback, text selection, tappable links, multiple tabs (each with its own shell or SSH session, named automatically, with rename and duplicate), background SSH keep-alive, Rust autocomplete & safety guard. |
+| **iOS** (iOS 16+) | `Segoro-ios-unsigned-<version>.ipa`, `SegoroCore-<version>.xcframework.zip` | SwiftUI terminal shell linked against `SegoroCore.xcframework` with Rust VT100 buffer, multiple tabs (named automatically, with rename and duplicate), text selection, tappable links, autocomplete, and safety guard. Unsigned `.ipa` for sideloading via AltStore, SideStore, or Sideloadly (or build and sign with Xcode). |
 | **Desktop** (macOS / Linux) | `segoro-terminal` | Lightweight `eframe`/`winit` terminal with native Unix PTY (`openpty`), profiles, and SSH launcher. |
 
 ## Installing a Release

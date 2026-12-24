@@ -28,6 +28,10 @@ class TerminalTab(
     val localLine = StringBuilder()
     var historyIndex = -1
     var sshLabel: String? = null
+
+    /** Name the user gave this tab. Null while it is named automatically. */
+    var customName: String? = null
+    var savedHostLabel: String? = null
     var remoteTitle: String? = null
     var lastSshTarget: SshTarget? = null
     var lastKeyId: String? = null
@@ -39,6 +43,21 @@ class TerminalTab(
 
     @Volatile var isClosed: Boolean = false
         private set
+
+    val autoName: String
+        get() {
+            val target = lastSshTarget
+            val running = sessionManager.runningCommand
+            return when {
+                target != null && sshLabel != null -> TabNames.ssh(savedHostLabel, target, remoteTitle)
+                target != null && (running == null || sessionManager.isSshActive) ->
+                    TabNames.ssh(savedHostLabel, target, null)
+                running != null -> running
+                else -> TabNames.directory(sessionManager.localDir.path, sessionManager.homeDir.path)
+            }
+        }
+
+    val name: String get() = customName ?: autoName
 
     init {
         sessionManager.resizePty(cols, rows)
@@ -91,6 +110,8 @@ class TerminalTab(
         if (connectedSshLabel != null) {
             // Clear synchronously BEFORE the SSH read loop starts so MOTD/prompt is never wiped.
             clear()
+            // Forget the title of whatever ran in this tab before.
+            feed("\u001B]2;zsh\u0007")
         }
         callback.onTabSshStatusChanged(this, connectedSshLabel, endMessage)
     }

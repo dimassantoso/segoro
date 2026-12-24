@@ -44,11 +44,13 @@ import com.segoro.terminal.session.SftpEntry
 import com.segoro.terminal.session.SnippetStore
 import com.segoro.terminal.session.SshTarget
 import com.segoro.terminal.session.TabEventCallback
+import com.segoro.terminal.session.TabNames
 import com.segoro.terminal.session.TerminalSessionManager
 import com.segoro.terminal.session.TerminalTab
 import com.segoro.terminal.ui.SftpDialog
 import com.segoro.terminal.ui.SshConnectRequest
 import com.segoro.terminal.ui.SshDialogs
+import com.segoro.terminal.ui.TabDialogs
 import com.segoro.terminal.ui.TerminalCanvasView
 import com.segoro.terminal.ui.TerminalInputListener
 import com.segoro.terminal.ui.TerminalTheme
@@ -70,6 +72,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         private const val KEY_PROFILE_INDEX = "profile_index"
         private const val MAX_HISTORY = 100
         private const val MAX_AUTO_RECONNECT_ATTEMPTS = 3
+        private const val TAB_NAME_DELAY_MS = 400L
 
         private const val REQ_SFTP_DOWNLOAD = 101
         private const val REQ_SFTP_UPLOAD = 102
@@ -95,6 +98,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
     private var altArmed = false
     private var extendedKeyPage = false
     private val renderPending = AtomicBoolean(false)
+    private val titlesPending = AtomicBoolean(false)
 
     private var searchHits: List<SearchHit> = emptyList()
     private var searchIndex: Int = -1
@@ -171,6 +175,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             textSize = 13f
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
+            setOnLongClickListener { showTabMenu(activeTab); true }
         }
         topBar.addView(sessionTitle, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
 
@@ -426,11 +431,71 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
 
     // --- Tabs ---
 
-    private fun openTab() {
-        val tab = SessionRegistry.createTab(filesDir, terminalView.currentCols(), terminalView.currentRows(), activeProfileIndex)
+    private fun openTab(after: TerminalTab? = null) {
+        val tab = SessionRegistry.createTab(
+            filesDir, terminalView.currentCols(), terminalView.currentRows(), activeProfileIndex, after
+        )
+        if (after != null) tab.sessionManager.localDir = after.sessionManager.localDir
         writeLocalPrompt(freshLine = false, tab = tab)
         tab.sessionManager.startLocalShell()
         selectTab(tab)
+    }
+
+    /** Opens the same host, or the same local directory, in a new tab next to [source]. */
+    private fun duplicateTab(source: TerminalTab) {
+        if (source.isClosed) return
+        openTab(after = source)
+        val target = source.lastSshTarget ?: return
+        // A local port can only be bound once, so a live source tab keeps its forwards.
+        val keepsForwards = source.sessionManager.isSshActive && source.lastLocalForwards.isNotEmpty()
+        if (keepsForwards) feedEmulator("\r\n[ssh] Port forwards stay with the original tab.\r\n")
+        connectWithRequest(
+            SshConnectRequest(
+                target = target,
+                password = null,
+                keyId = source.lastKeyId,
+                inlineKey = null,
+                jumpHostId = source.lastJumpHostId,
+                localForwards = if (keepsForwards) emptyList() else source.lastLocalForwards,
+                autoReconnect = source.lastAutoReconnect
+            )
+        )
+    }
+
+    private fun renameTab(tab: TerminalTab) {
+        TabDialogs.showRename(this, tab.customName, tab.autoName) { typed ->
+            tab.customName = TabNames.custom(typed)
+            refreshChrome()
+        }
+    }
+
+    private fun showTabMenu(tab: TerminalTab) {
+        TabDialogs.showMenu(
+            activity = this,
+            name = tab.name,
+            canClose = tabs.size > 1,
+            onRename = { renameTab(tab) },
+            onDuplicate = { duplicateTab(tab) },
+            onClose = { closeTab(tab) }
+        )
+    }
+
+    /** Picks up titles set by programs in tabs that are not on screen. */
+    private fun scheduleTitleRefresh() {
+        if (!titlesPending.compareAndSet(false, true)) return
+        terminalView.postDelayed({
+            titlesPending.set(false)
+            var changed = false
+            for (tab in tabs) {
+                if (tab === activeTab || tab.sshLabel == null) continue
+                val title = FrameParser.parseTitle(tab.renderFrame(0))
+                if (title != tab.remoteTitle) {
+                    tab.remoteTitle = title
+                    changed = true
+                }
+            }
+            if (changed) refreshChrome()
+        }, TAB_NAME_DELAY_MS)
     }
 
     private fun selectTab(tab: TerminalTab) {
@@ -465,7 +530,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         (statusDot.background as? GradientDrawable)?.setColor(
             if (sshLabel != null) TerminalTheme.STATUS_LIVE else TerminalTheme.STATUS_IDLE
         )
-        val displayTitle = when {
+        val displayTitle = activeTab.customName ?: when {
             sshLabel != null && !activeTab.remoteTitle.isNullOrBlank() && activeTab.remoteTitle != "zsh" ->
                 activeTab.remoteTitle!!
             sshLabel != null -> sshLabel
@@ -497,18 +562,13 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
 
     private fun buildTabChip(number: Int, tab: TerminalTab): View {
         val active = tab === activeTab
-        val name = when {
-            tab.sshLabel != null && !tab.remoteTitle.isNullOrBlank() && tab.remoteTitle != "zsh" ->
-                tab.remoteTitle!!.take(18)
-            tab.sshLabel != null -> tab.sshLabel!!
-            else -> "sh"
-        }
+        val name = tab.name
         val chip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = flatBox(TerminalTheme.BG_KEY, 4, if (active) TerminalTheme.ACCENT else TerminalTheme.LINE_HAIR)
         }
         chip.addView(TextView(this).apply {
-            text = "$number $name"
+            text = "$number ${TabNames.chip(name)}"
             contentDescription = "Tab $number, $name"
             isSelected = active
             textSize = 12f
@@ -522,6 +582,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             )
             setPadding(dp(12), dp(8), dp(if (active) 4 else 12), dp(8))
             setOnClickListener { if (tab !== activeTab) selectTab(tab) }
+            setOnLongClickListener { showTabMenu(tab); true }
         })
         if (active) {
             chip.addView(TextView(this).apply {
@@ -746,6 +807,8 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         }
 
         sessionManager.executeLocalLine(cmd)
+        // Quick commands finish before this runs, so the tab name does not flicker.
+        terminalView.postDelayed({ refreshChrome() }, TAB_NAME_DELAY_MS)
     }
 
     override fun onSpecialKey(seq: String) {
@@ -783,6 +846,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
                 feedEmulator("^C\r\n")
                 sessionManager.interruptLocalShell()
                 writeLocalPrompt(freshLine = false)
+                refreshChrome()
             }
             0x0C -> {
                 clearScreen()
@@ -821,6 +885,8 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         val items = ArrayList<String>().apply {
             add("Paste")
             add("Copy visible text")
+            add("Rename tab")
+            add("Duplicate tab")
             add("Snippets")
             if (sessionManager.isSshConnected) add("SFTP Files")
             add("Find in scrollback")
@@ -837,6 +903,8 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
                 when (items[which]) {
                     "Paste" -> pasteFromClipboard()
                     "Copy visible text" -> onCopyText(activeTab.visibleText())
+                    "Rename tab" -> renameTab(activeTab)
+                    "Duplicate tab" -> duplicateTab(activeTab)
                     "Snippets" -> SshDialogs.showSnippetsDialog(
                         activity = this,
                         snippetStore = snippetStore,
@@ -1200,6 +1268,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
 
     private fun launchConnect(req: SshConnectRequest, jumpHost: com.segoro.terminal.session.SavedHost?) {
         activeTab.lastSshTarget = req.target
+        activeTab.savedHostLabel = hostStore.list().firstOrNull { it.toTarget() == req.target }?.label
         activeTab.lastKeyId = req.keyId
         activeTab.lastJumpHostId = req.jumpHostId
         activeTab.lastLocalForwards = req.localForwards
@@ -1312,6 +1381,8 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
     override fun onTabBytes(tab: TerminalTab, utf8Chunk: String) {
         if (::activeTab.isInitialized && tab === activeTab) {
             scheduleRender()
+        } else if (tab.sshLabel != null && utf8Chunk.contains("\u001B]")) {
+            scheduleTitleRefresh()
         }
     }
 
@@ -1319,6 +1390,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         runOnUiThread {
             if (!tab.isClosed) {
                 if (::activeTab.isInitialized && tab === activeTab) scheduleRender()
+                refreshChrome()
                 updateKeepAlive()
             }
         }
