@@ -27,6 +27,51 @@ fn rgb_to_c32(c: Rgb) -> Color32 {
     Color32::from_rgb(c.r, c.g, c.b)
 }
 
+pub(crate) fn snippets_tsv_path() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    Some(PathBuf::from(home).join(".config").join("segoro").join("snippets.tsv"))
+}
+
+pub(crate) fn load_desktop_snippets() -> Vec<(String, String)> {
+    let Some(path) = snippets_tsv_path() else {
+        return Vec::new();
+    };
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return vec![
+            ("tmux attach".to_string(), "tmux attach || tmux".to_string()),
+            ("docker ps".to_string(), "docker ps".to_string()),
+        ];
+    };
+    let mut out = Vec::new();
+    for line in content.lines().take(100) {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((label, cmd)) = line.split_once('\t') {
+            if !cmd.trim().is_empty() {
+                out.push((label.trim().to_string(), cmd.to_string()));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn save_desktop_snippets(items: &[(String, String)]) {
+    let Some(path) = snippets_tsv_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut out = String::from("# label\tcommand\n");
+    for (label, cmd) in items.iter().take(100) {
+        let l = label.replace(['\t', '\n', '\r'], " ");
+        let c = cmd.replace(['\t', '\n', '\r'], " ");
+        out.push_str(&format!("{}\t{}\n", l, c));
+    }
+    let _ = std::fs::write(path, out);
+}
+
 pub struct SegoroApp {
     pub(crate) tabs: Vec<TabSession>,
     pub(crate) active_tab: usize,
@@ -45,6 +90,10 @@ pub struct SegoroApp {
     pub(crate) toolchain_status: Option<MobileToolchainStatus>,
     pub(crate) mobile_mode: bool,
     pub(crate) find_query: String,
+    pub(crate) find_index: usize,
+    pub(crate) snippets: Vec<(String, String)>,
+    pub(crate) new_snippet_label: String,
+    pub(crate) new_snippet_cmd: String,
     pub(crate) sticky_ctrl: bool,
     pub(crate) sticky_alt: bool,
     pub(crate) started_at: Instant,
@@ -97,6 +146,10 @@ impl SegoroApp {
             toolchain_status: None,
             mobile_mode: start_mobile,
             find_query: String::new(),
+            find_index: 0,
+            snippets: load_desktop_snippets(),
+            new_snippet_label: String::new(),
+            new_snippet_cmd: String::new(),
             sticky_ctrl: false,
             sticky_alt: false,
             started_at: Instant::now(),
@@ -458,6 +511,17 @@ impl SegoroApp {
         if !self.show_find_bar {
             return;
         }
+        let hits = self
+            .tabs
+            .get(self.active_tab)
+            .map(|t| t.emulator.search_scrollback(&self.find_query, 200))
+            .unwrap_or_default();
+        if hits.is_empty() {
+            self.find_index = 0;
+        } else if self.find_index >= hits.len() {
+            self.find_index = hits.len() - 1;
+        }
+
         egui::Frame::new()
             .fill(Color32::from_rgb(26, 30, 40))
             .inner_margin(egui::Margin::symmetric(12, 6))
@@ -465,15 +529,38 @@ impl SegoroApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Find in terminal:").size(12.0).color(Color32::from_rgb(180, 190, 210)));
-                    ui.add(
+                    let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.find_query)
-                            .desired_width(240.0)
-                            .hint_text("Type to highlight matches..."),
+                            .desired_width(220.0)
+                            .hint_text("Type to search scrollback..."),
                     );
-                    if !self.find_query.is_empty() {
-                        if ui.button("Clear").clicked() {
-                            self.find_query.clear();
+                    if resp.changed() {
+                        self.find_index = 0;
+                        if let (Some(hit), Some(tab)) = (hits.first(), self.tabs.get_mut(self.active_tab)) {
+                            tab.scroll_offset = hit.scroll_back;
                         }
+                    }
+                    let counter = if hits.is_empty() {
+                        "0/0".to_string()
+                    } else {
+                        format!("{}/{}", self.find_index + 1, hits.len())
+                    };
+                    ui.label(RichText::new(counter).monospace().size(11.0).color(Color32::from_rgb(150, 160, 180)));
+                    if ui.button("Prev").clicked() && !hits.is_empty() {
+                        self.find_index = (self.find_index + 1) % hits.len();
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                            tab.scroll_offset = hits[self.find_index].scroll_back;
+                        }
+                    }
+                    if ui.button("Next").clicked() && !hits.is_empty() {
+                        self.find_index = (self.find_index + hits.len() - 1) % hits.len();
+                        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                            tab.scroll_offset = hits[self.find_index].scroll_back;
+                        }
+                    }
+                    if !self.find_query.is_empty() && ui.button("Clear").clicked() {
+                        self.find_query.clear();
+                        self.find_index = 0;
                     }
                     if ui.button("Close").clicked() {
                         self.show_find_bar = false;
@@ -587,11 +674,13 @@ impl SegoroApp {
                     fg_rgb = Rgb::new(fg_rgb.r / 2, fg_rgb.g / 2, fg_rgb.b / 2);
                 }
 
-                // Collect run of same attrs
+                // Collect run of same attrs, skipping wide continuation placeholders
                 let run_start = c;
                 let mut run_str = String::new();
                 while c < cells.len() && cells[c].attrs == cell.attrs {
-                    run_str.push(cells[c].ch);
+                    if !cells[c].wide_continuation {
+                        run_str.push(cells[c].ch);
+                    }
                     c += 1;
                 }
 
@@ -1028,12 +1117,19 @@ impl eframe::App for SegoroApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        // Drain live PTY output across all open tabs
+        // Drain live PTY output across all open tabs (+ OSC 52 clipboard sync)
         let mut got_output = false;
+        let mut osc_clipboard: Option<String> = None;
         for tab in &mut self.tabs {
             if tab.poll_pty() {
                 got_output = true;
             }
+            if let Some(clip) = tab.emulator.take_clipboard() {
+                osc_clipboard = Some(clip);
+            }
+        }
+        if let Some(clip) = osc_clipboard {
+            ctx.copy_text(clip);
         }
         if got_output {
             ctx.request_repaint();

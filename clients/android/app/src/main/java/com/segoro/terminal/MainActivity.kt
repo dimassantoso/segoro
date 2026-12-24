@@ -14,6 +14,9 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.OpenableColumns
+import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
@@ -30,11 +33,21 @@ import com.segoro.terminal.core.FrameParser
 import com.segoro.terminal.core.NativeBridge
 import com.segoro.terminal.core.SearchHit
 import com.segoro.terminal.session.HostStore
+import com.segoro.terminal.session.JumpHopConfig
 import com.segoro.terminal.session.KeyStoreManager
+import com.segoro.terminal.session.LocalForward
+import com.segoro.terminal.session.NetworkMonitor
+import com.segoro.terminal.session.SavedSnippet
+import com.segoro.terminal.session.SessionRegistry
+import com.segoro.terminal.session.SftpClient
+import com.segoro.terminal.session.SftpEntry
+import com.segoro.terminal.session.SnippetStore
 import com.segoro.terminal.session.SshTarget
 import com.segoro.terminal.session.TabEventCallback
 import com.segoro.terminal.session.TerminalSessionManager
 import com.segoro.terminal.session.TerminalTab
+import com.segoro.terminal.ui.SftpDialog
+import com.segoro.terminal.ui.SshConnectRequest
 import com.segoro.terminal.ui.SshDialogs
 import com.segoro.terminal.ui.TerminalCanvasView
 import com.segoro.terminal.ui.TerminalInputListener
@@ -44,7 +57,8 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Slim Android Activity coordinator for the Segoro mobile terminal.
+ * Slim Android Activity coordinator attached to the process-level [SessionRegistry] so
+ * backgrounding or Activity recreation never drops live SSH sessions.
  * Preserves `com.segoro.terminal.MainActivity` component identity for clean APK upgrades.
  */
 class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
@@ -55,25 +69,28 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         private const val KEY_FONT_SIZE_SP = "font_size_sp"
         private const val KEY_PROFILE_INDEX = "profile_index"
         private const val MAX_HISTORY = 100
+        private const val MAX_AUTO_RECONNECT_ATTEMPTS = 3
 
-        private const val RESET_AFTER_SSH =
-            "\u0018\u001B[?1049l\u001B7\u001B[r\u001B8\u001B[0m\u001B[?25h\u001B[?1l\u001B[?1000l\u001B[?1006l\u001B[?2004l\r\n\u001B[J"
+        private const val REQ_SFTP_DOWNLOAD = 101
+        private const val REQ_SFTP_UPLOAD = 102
 
         private val PRIMARY_KEYS = listOf("ESC", "TAB", "CTRL", "^C", "←", "↓", "↑", "→", "...")
         private val EXTENDED_KEYS = listOf("|", "~", "/", "-", "_", "ALT", "^D", "^L", "...")
     }
 
-    private val tabs = ArrayList<TerminalTab>()
+    private val tabs: ArrayList<TerminalTab> get() = SessionRegistry.tabs
+    private val commandHistory: ArrayList<String> get() = SessionRegistry.commandHistory
     @Volatile private lateinit var activeTab: TerminalTab
 
     private lateinit var hostStore: HostStore
     private lateinit var keyStore: KeyStoreManager
+    private lateinit var snippetStore: SnippetStore
+    private lateinit var networkMonitor: NetworkMonitor
     private var profileNames: List<String> = listOf("True Black")
     private var activeProfileIndex: Int = 0
 
     private val sessionManager: TerminalSessionManager get() = activeTab.sessionManager
     private val localLine: StringBuilder get() = activeTab.localLine
-    private val commandHistory = ArrayList<String>()
     private var ctrlArmed = false
     private var altArmed = false
     private var extendedKeyPage = false
@@ -81,6 +98,11 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
 
     private var searchHits: List<SearchHit> = emptyList()
     private var searchIndex: Int = -1
+
+    // Pending SAF SFTP transfer state
+    private var pendingSftpClient: SftpClient? = null
+    private var pendingSftpEntry: SftpEntry? = null
+    private var pendingSftpDir: String = "/"
 
     private lateinit var statusDot: View
     private lateinit var sessionTitle: TextView
@@ -108,6 +130,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
 
         hostStore = HostStore(this)
         keyStore = KeyStoreManager(this)
+        snippetStore = SnippetStore(this)
         profileNames = FrameParser.parseProfileNames(NativeBridge.profileNamesJson())
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -277,7 +300,19 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         root.addView(keyBar, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         setContentView(root)
-        openTab()
+
+        SessionRegistry.attachUi(this)
+        if (tabs.isNotEmpty()) {
+            val idx = SessionRegistry.activeTabIndex.coerceIn(0, tabs.lastIndex)
+            selectTab(tabs[idx])
+        } else {
+            openTab()
+        }
+
+        networkMonitor = NetworkMonitor(this) { handleNetworkRestored() }
+        networkMonitor.start()
+        updateKeepAlive()
+
         terminalView.post { terminalView.focusAndShowKeyboard() }
     }
 
@@ -392,9 +427,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
     // --- Tabs ---
 
     private fun openTab() {
-        val tab = TerminalTab(filesDir, terminalView.currentCols(), terminalView.currentRows(), this)
-        tab.setProfile(activeProfileIndex)
-        tabs.add(tab)
+        val tab = SessionRegistry.createTab(filesDir, terminalView.currentCols(), terminalView.currentRows(), activeProfileIndex)
         writeLocalPrompt(freshLine = false, tab = tab)
         tab.sessionManager.startLocalShell()
         selectTab(tab)
@@ -402,6 +435,8 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
 
     private fun selectTab(tab: TerminalTab) {
         activeTab = tab
+        SessionRegistry.activeTabIndex = tabs.indexOf(tab).coerceAtLeast(0)
+        terminalView.syncBellBaseline(tab.lastBellCount)
         setCtrlArmed(false)
         setAltArmed(false)
         terminalView.resetScroll()
@@ -416,8 +451,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
     private fun closeTab(tab: TerminalTab) {
         val idx = tabs.indexOf(tab)
         if (idx < 0 || tabs.size <= 1) return
-        tabs.removeAt(idx)
-        tab.close()
+        SessionRegistry.closeTab(tab)
         updateKeepAlive()
         if (tab === activeTab) {
             selectTab(tabs[idx.coerceAtMost(tabs.size - 1)])
@@ -427,15 +461,21 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
     }
 
     private fun refreshChrome() {
-        val label = activeTab.sshLabel
+        val sshLabel = activeTab.sshLabel
         (statusDot.background as? GradientDrawable)?.setColor(
-            if (label != null) TerminalTheme.STATUS_LIVE else TerminalTheme.STATUS_IDLE
+            if (sshLabel != null) TerminalTheme.STATUS_LIVE else TerminalTheme.STATUS_IDLE
         )
-        sessionTitle.text = label ?: "segoro ~"
-        sshBtn.text = if (label != null) "Disconnect" else "SSH"
-        sshBtn.setTextColor(if (label != null) TerminalTheme.DANGER_INK else TerminalTheme.TEXT_INK)
+        val displayTitle = when {
+            sshLabel != null && !activeTab.remoteTitle.isNullOrBlank() && activeTab.remoteTitle != "zsh" ->
+                activeTab.remoteTitle!!
+            sshLabel != null -> sshLabel
+            else -> "segoro ~"
+        }
+        sessionTitle.text = displayTitle
+        sshBtn.text = if (sshLabel != null) "Disconnect" else "SSH"
+        sshBtn.setTextColor(if (sshLabel != null) TerminalTheme.DANGER_INK else TerminalTheme.TEXT_INK)
 
-        val canReconnect = label == null && !activeTab.sessionManager.isSshActive && activeTab.lastSshTarget != null
+        val canReconnect = sshLabel == null && !activeTab.sessionManager.isSshActive && activeTab.lastSshTarget != null
         reconnectBtn.visibility = if (canReconnect) View.VISIBLE else View.GONE
 
         tabRow.removeAllViews()
@@ -457,7 +497,12 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
 
     private fun buildTabChip(number: Int, tab: TerminalTab): View {
         val active = tab === activeTab
-        val name = tab.sshLabel ?: "sh"
+        val name = when {
+            tab.sshLabel != null && !tab.remoteTitle.isNullOrBlank() && tab.remoteTitle != "zsh" ->
+                tab.remoteTitle!!.take(18)
+            tab.sshLabel != null -> tab.sshLabel!!
+            else -> "sh"
+        }
         val chip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             background = flatBox(TerminalTheme.BG_KEY, 4, if (active) TerminalTheme.ACCENT else TerminalTheme.LINE_HAIR)
@@ -522,6 +567,13 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             val encoded = activeTab.renderFrame(terminalView.currentScrollBack())
             if (encoded.isNotEmpty()) {
                 terminalView.updateFrame(encoded)
+                terminalView.currentFrame()?.let { f ->
+                    activeTab.lastBellCount = f.bellCount
+                    if (activeTab.sshLabel != null && f.title != activeTab.remoteTitle) {
+                        activeTab.remoteTitle = f.title
+                        refreshChrome()
+                    }
+                }
             }
         }
     }
@@ -575,6 +627,11 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         }
     }
 
+    private fun arrowSeq(dir: Char): String {
+        val decckm = terminalView.currentFrame()?.appCursorKeys == true
+        return if (decckm) "\u001BO$dir" else "\u001B[$dir"
+    }
+
     private fun handleKeyBarTap(label: String) {
         terminalView.resetScroll()
         when (label) {
@@ -585,10 +642,10 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             "^C" -> onControlKey(0x03)
             "^D" -> onControlKey(0x04)
             "^L" -> onControlKey(0x0C)
-            "←" -> onSpecialKey("\u001B[D")
-            "↓" -> onSpecialKey("\u001B[B")
-            "↑" -> onSpecialKey("\u001B[A")
-            "→" -> onSpecialKey("\u001B[C")
+            "←" -> onSpecialKey(arrowSeq('D'))
+            "↓" -> onSpecialKey(arrowSeq('B'))
+            "↑" -> onSpecialKey(arrowSeq('A'))
+            "→" -> onSpecialKey(arrowSeq('C'))
             "..." -> {
                 extendedKeyPage = !extendedKeyPage
                 rebuildKeyBar()
@@ -678,7 +735,9 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         if (parsedSsh != null) {
             parsedSsh.onSuccess { target ->
                 saveLastTarget(target)
-                connectActiveTab(target)
+                connectWithRequest(
+                    SshConnectRequest(target, null, null, null, null, emptyList(), true)
+                )
             }.onFailure { err ->
                 feedEmulator("${err.message}\r\n")
                 writeLocalPrompt(freshLine = false)
@@ -707,8 +766,8 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
                     redrawLocalLine()
                 }
             }
-            "\u001B[A" -> stepHistory(-1)
-            "\u001B[B" -> stepHistory(1)
+            "\u001B[A", "\u001BOA" -> stepHistory(-1)
+            "\u001B[B", "\u001BOB" -> stepHistory(1)
         }
     }
 
@@ -757,24 +816,37 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
 
     override fun onLongPressMenu() {
         val currentTheme = profileNames.getOrElse(activeProfileIndex) { "True Black" }
-        val items = arrayOf(
-            "Paste",
-            "Copy visible text",
-            "Find in scrollback",
-            "Theme: $currentTheme",
-            "SSH Keys",
-            "Larger text",
-            "Smaller text",
-            "Clear screen"
-        )
+        val pm = getSystemService(PowerManager::class.java)
+        val batteryUnrestricted = pm?.isIgnoringBatteryOptimizations(packageName) == true
+        val items = ArrayList<String>().apply {
+            add("Paste")
+            add("Copy visible text")
+            add("Snippets")
+            if (sessionManager.isSshConnected) add("SFTP Files")
+            add("Find in scrollback")
+            add("Theme: $currentTheme")
+            add("SSH Keys")
+            add("Import ~/.ssh/config")
+            add(if (batteryUnrestricted) "Background keep-alive: Unrestricted" else "Enable unrestricted background")
+            add("Larger text")
+            add("Smaller text")
+            add("Clear screen")
+        }
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> pasteFromClipboard()
-                    1 -> onCopyText(activeTab.visibleText())
-                    2 -> openFindBar()
-                    3 -> showThemePicker()
-                    4 -> SshDialogs.showKeyManagerDialog(
+            .setItems(items.toTypedArray()) { _, which ->
+                when (items[which]) {
+                    "Paste" -> pasteFromClipboard()
+                    "Copy visible text" -> onCopyText(activeTab.visibleText())
+                    "Snippets" -> SshDialogs.showSnippetsDialog(
+                        activity = this,
+                        snippetStore = snippetStore,
+                        onRunSnippet = { runSnippet(it) },
+                        onToast = { Toast.makeText(this, it, Toast.LENGTH_SHORT).show() }
+                    )
+                    "SFTP Files" -> openSftpBrowser()
+                    "Find in scrollback" -> openFindBar()
+                    "Theme: $currentTheme" -> showThemePicker()
+                    "SSH Keys" -> SshDialogs.showKeyManagerDialog(
                         activity = this,
                         keyStore = keyStore,
                         hostStore = hostStore,
@@ -784,9 +856,16 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
                         },
                         onToast = { msg -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
                     )
-                    5 -> terminalView.adjustFontSize(1.5f)
-                    6 -> terminalView.adjustFontSize(-1.5f)
-                    7 -> {
+                    "Import ~/.ssh/config" -> SshDialogs.showImportConfigDialog(
+                        activity = this,
+                        hostStore = hostStore,
+                        onToast = { Toast.makeText(this, it, Toast.LENGTH_SHORT).show() }
+                    )
+                    "Background keep-alive: Unrestricted",
+                    "Enable unrestricted background" -> openBatterySettings()
+                    "Larger text" -> terminalView.adjustFontSize(1.5f)
+                    "Smaller text" -> terminalView.adjustFontSize(-1.5f)
+                    "Clear screen" -> {
                         clearScreen()
                         if (!sessionManager.isSshConnected) {
                             writeLocalPrompt(freshLine = false)
@@ -795,6 +874,158 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
                 }
             }
             .show()
+    }
+
+    private fun openBatterySettings() {
+        val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+        runCatching { startActivity(intent) }.onFailure {
+            Toast.makeText(this, "Open Settings > Apps > Segoro > Battery > Unrestricted", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun runSnippet(snippet: SavedSnippet) {
+        terminalView.resetScroll()
+        if (sessionManager.isSshConnected) {
+            val suffix = if (snippet.sendEnter) "\r" else ""
+            sessionManager.sendRawToSsh((snippet.command + suffix).toByteArray(StandardCharsets.UTF_8))
+        } else {
+            localLine.setLength(0)
+            localLine.append(snippet.command)
+            redrawLocalLine()
+            if (snippet.sendEnter) onEnter()
+        }
+    }
+
+    private fun openSftpBrowser() {
+        Thread {
+            val ch = sessionManager.openSftpChannel()
+            runOnUiThread {
+                if (ch == null) {
+                    Toast.makeText(this, "Could not open SFTP channel", Toast.LENGTH_SHORT).show()
+                    return@runOnUiThread
+                }
+                val client = SftpClient(ch)
+                SftpDialog.show(
+                    activity = this,
+                    client = client,
+                    onRequestDownload = { entry, c, dir ->
+                        pendingSftpClient = c
+                        pendingSftpEntry = entry
+                        pendingSftpDir = dir
+                        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "application/octet-stream"
+                            putExtra(Intent.EXTRA_TITLE, entry.name)
+                        }
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(intent, REQ_SFTP_DOWNLOAD)
+                    },
+                    onRequestUpload = { dir, c ->
+                        pendingSftpClient = c
+                        pendingSftpDir = dir
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                        }
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(intent, REQ_SFTP_UPLOAD)
+                    },
+                    onToast = { Toast.makeText(this, it, Toast.LENGTH_SHORT).show() }
+                )
+            }
+        }.start()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        val uri: Uri? = data?.data
+        val client = pendingSftpClient
+        val dir = pendingSftpDir
+
+        if (requestCode == REQ_SFTP_DOWNLOAD && client != null) {
+            val entry = pendingSftpEntry
+            pendingSftpClient = null
+            pendingSftpEntry = null
+            if (resultCode == RESULT_OK && uri != null && entry != null) {
+                val out = runCatching { contentResolver.openOutputStream(uri) }.getOrNull()
+                if (out != null) {
+                    client.downloadToStream(entry.fullPath, out) { res ->
+                        runOnUiThread {
+                            res.onSuccess {
+                                Toast.makeText(this, "Downloaded ${entry.name}", Toast.LENGTH_SHORT).show()
+                            }.onFailure { err ->
+                                Toast.makeText(this, "Download failed: ${err.message}", Toast.LENGTH_SHORT).show()
+                            }
+                            reopenSftp(client, dir)
+                        }
+                    }
+                    return
+                }
+            }
+            reopenSftp(client, dir)
+        } else if (requestCode == REQ_SFTP_UPLOAD && client != null) {
+            pendingSftpClient = null
+            if (resultCode == RESULT_OK && uri != null) {
+                val name = resolveDisplayName(uri) ?: "upload.bin"
+                val safeName = name.replace("/", "_").replace("..", "_")
+                val remotePath = if (dir.endsWith("/")) "$dir$safeName" else "$dir/$safeName"
+                val input = runCatching { contentResolver.openInputStream(uri) }.getOrNull()
+                if (input != null) {
+                    client.uploadFromStream(input, remotePath) { res ->
+                        runOnUiThread {
+                            res.onSuccess {
+                                Toast.makeText(this, "Uploaded $safeName", Toast.LENGTH_SHORT).show()
+                            }.onFailure { err ->
+                                Toast.makeText(this, "Upload failed: ${err.message}", Toast.LENGTH_SHORT).show()
+                            }
+                            reopenSftp(client, dir)
+                        }
+                    }
+                    return
+                }
+            }
+            reopenSftp(client, dir)
+        }
+    }
+
+    private fun reopenSftp(client: SftpClient, dir: String) {
+        SftpDialog.show(
+            activity = this,
+            client = client,
+            startPath = dir,
+            onRequestDownload = { entry, c, cur ->
+                pendingSftpClient = c
+                pendingSftpEntry = entry
+                pendingSftpDir = cur
+                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "application/octet-stream"
+                    putExtra(Intent.EXTRA_TITLE, entry.name)
+                }
+                @Suppress("DEPRECATION")
+                startActivityForResult(intent, REQ_SFTP_DOWNLOAD)
+            },
+            onRequestUpload = { cur, c ->
+                pendingSftpClient = c
+                pendingSftpDir = cur
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }
+                @Suppress("DEPRECATION")
+                startActivityForResult(intent, REQ_SFTP_UPLOAD)
+            },
+            onToast = { Toast.makeText(this, it, Toast.LENGTH_SHORT).show() }
+        )
+    }
+
+    private fun resolveDisplayName(uri: Uri): String? {
+        return runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()
     }
 
     private fun showThemePicker() {
@@ -858,7 +1089,8 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         if (text.isEmpty()) return
         terminalView.resetScroll()
         if (sessionManager.isSshConnected) {
-            sessionManager.sendRawToSsh(text.toByteArray(StandardCharsets.UTF_8))
+            val formatted = activeTab.formatPaste(text)
+            sessionManager.sendRawToSsh(formatted.toByteArray(StandardCharsets.UTF_8))
         } else {
             onTextInput(text)
         }
@@ -934,7 +1166,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         }
     }
 
-    // --- SSH Quick Connect, Saved Hosts, Reconnect & Keep-Alive ---
+    // --- SSH Quick Connect, Saved Hosts, Jump Host, Biometric Gate & Auto-Reconnect ---
 
     private fun saveLastTarget(target: SshTarget) {
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -944,23 +1176,52 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             .apply()
     }
 
-    private fun connectActiveTab(
-        target: SshTarget,
-        password: String? = null,
-        keyId: String? = null,
-        inlineKey: String? = null
-    ) {
-        activeTab.lastSshTarget = target
-        activeTab.lastKeyId = keyId
-        val decryptedKey = keyId?.let { keyStore.decryptKeyBytes(it) }
-        if (keyId != null && decryptedKey == null) {
+    private fun connectWithRequest(req: SshConnectRequest) {
+        val keyMeta = req.keyId?.let { keyStore.findMeta(it) }
+        val jumpHost = req.jumpHostId?.let { hostStore.findById(it) }
+        val jumpKeyMeta = jumpHost?.keyId?.let { keyStore.findMeta(it) }
+
+        val needsBio = (keyMeta?.requireBiometric == true) || (jumpKeyMeta?.requireBiometric == true)
+        if (needsBio) {
+            KeyStoreManager.authenticateBiometric(
+                activity = this,
+                title = "Unlock SSH Key",
+                subtitle = "Authenticate to connect to ${req.target.display()}",
+                onSuccess = { launchConnect(req, jumpHost) },
+                onError = { msg ->
+                    feedEmulator("\r\n[ssh] $msg\r\n")
+                    writeLocalPrompt(freshLine = false)
+                }
+            )
+        } else {
+            launchConnect(req, jumpHost)
+        }
+    }
+
+    private fun launchConnect(req: SshConnectRequest, jumpHost: com.segoro.terminal.session.SavedHost?) {
+        activeTab.lastSshTarget = req.target
+        activeTab.lastKeyId = req.keyId
+        activeTab.lastJumpHostId = req.jumpHostId
+        activeTab.lastLocalForwards = req.localForwards
+        activeTab.lastAutoReconnect = req.autoReconnect
+
+        val decryptedKey = req.keyId?.let { keyStore.decryptKeyBytes(it) }
+        if (req.keyId != null && decryptedKey == null) {
             feedEmulator("\r\n[ssh] Stored key could not be decrypted; falling back to password.\r\n")
         }
+
+        val jumpHop = jumpHost?.let { jh ->
+            val jumpKey = jh.keyId?.let { keyStore.decryptKeyBytes(it) }
+            JumpHopConfig(jh.toTarget(), privateKeyBytes = jumpKey, password = null)
+        }
+
         sessionManager.connectSsh(
-            target = target,
-            initialPassword = password,
-            privateKeyPem = if (decryptedKey == null) inlineKey else null,
-            privateKeyBytes = decryptedKey
+            target = req.target,
+            initialPassword = req.password,
+            privateKeyPem = if (decryptedKey == null) req.inlineKey else null,
+            privateKeyBytes = decryptedKey,
+            jumpHop = jumpHop,
+            localForwards = req.localForwards
         )
         refreshChrome()
         updateKeepAlive()
@@ -973,11 +1234,48 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
 
     private fun reconnectActiveTab() {
         val target = activeTab.lastSshTarget ?: return
-        connectActiveTab(target = target, keyId = activeTab.lastKeyId)
+        connectWithRequest(
+            SshConnectRequest(
+                target = target,
+                password = null,
+                keyId = activeTab.lastKeyId,
+                inlineKey = null,
+                jumpHostId = activeTab.lastJumpHostId,
+                localForwards = activeTab.lastLocalForwards,
+                autoReconnect = activeTab.lastAutoReconnect
+            )
+        )
+    }
+
+    private fun handleNetworkRestored() {
+        for (tab in tabs) {
+            if (tab.isClosed || tab.sessionManager.isSshActive) continue
+            val target = tab.lastSshTarget ?: continue
+            if (!tab.lastAutoReconnect || tab.reconnectAttempts >= MAX_AUTO_RECONNECT_ATTEMPTS) continue
+            val keyId = tab.lastKeyId ?: continue
+            val keyMeta = keyStore.findMeta(keyId) ?: continue
+            if (keyMeta.requireBiometric) continue
+            val jumpHost = tab.lastJumpHostId?.let { hostStore.findById(it) }
+            val jumpKeyMeta = jumpHost?.keyId?.let { keyStore.findMeta(it) }
+            if (jumpKeyMeta?.requireBiometric == true) continue
+
+            tab.reconnectAttempts += 1
+            val decryptedKey = keyStore.decryptKeyBytes(keyId) ?: continue
+            val jumpHop = jumpHost?.let { jh ->
+                JumpHopConfig(jh.toTarget(), privateKeyBytes = jh.keyId?.let { keyStore.decryptKeyBytes(it) }, password = null)
+            }
+            tab.sessionManager.connectSsh(
+                target = target,
+                privateKeyBytes = decryptedKey,
+                jumpHop = jumpHop,
+                localForwards = tab.lastLocalForwards
+            )
+        }
+        updateKeepAlive()
     }
 
     private fun updateKeepAlive() {
-        SshKeepAliveService.update(this, tabs.count { it.sessionManager.isSshActive })
+        SshKeepAliveService.update(this, SessionRegistry.activeSshCount())
     }
 
     private fun showSshDialog() {
@@ -991,11 +1289,11 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             keyStore = keyStore,
             lastTarget = lastTarget,
             lastPort = lastPort,
-            onConnect = { target, pw, keyId, inlineKey ->
-                saveLastTarget(target)
+            onConnect = { req ->
+                saveLastTarget(req.target)
                 localLine.setLength(0)
                 hideLocalSuggestions()
-                connectActiveTab(target, pw, keyId, inlineKey)
+                connectWithRequest(req)
             },
             onCopyPublicKey = { pub, name ->
                 onCopyText(pub)
@@ -1009,45 +1307,47 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         )
     }
 
-    // --- TabEventCallback ---
+    // --- TabEventCallback (bytes already fed by SessionRegistry) ---
 
     override fun onTabBytes(tab: TerminalTab, utf8Chunk: String) {
-        feedEmulator(utf8Chunk, tab)
+        if (::activeTab.isInitialized && tab === activeTab) {
+            scheduleRender()
+        }
     }
 
     override fun onTabLocalCommandFinished(tab: TerminalTab) {
-        if (!tab.sessionManager.isSshConnected) {
-            writeLocalPrompt(freshLine = false, tab = tab)
+        runOnUiThread {
+            if (!tab.isClosed) {
+                if (::activeTab.isInitialized && tab === activeTab) scheduleRender()
+                updateKeepAlive()
+            }
         }
-        runOnUiThread { if (!tab.isClosed) updateKeepAlive() }
     }
 
     override fun onTabSshStatusChanged(tab: TerminalTab, connectedSshLabel: String?, endMessage: String?) {
         runOnUiThread {
             if (tab.isClosed) return@runOnUiThread
-            tab.sshLabel = connectedSshLabel
-            tab.localLine.setLength(0)
-            if (connectedSshLabel == null) {
-                val message = if (endMessage != null) "$endMessage\r\n" else ""
-                feedEmulator(RESET_AFTER_SSH + message, tab)
-                writeLocalPrompt(freshLine = false, tab = tab)
+            if (connectedSshLabel != null) {
+                tab.reconnectAttempts = 0
             }
             refreshChrome()
             updateKeepAlive()
-            if (connectedSshLabel != null && tab === activeTab) {
-                hideLocalSuggestions()
-                terminalView.resetScroll()
+            if (::activeTab.isInitialized && tab === activeTab) {
+                if (connectedSshLabel != null) {
+                    hideLocalSuggestions()
+                    terminalView.resetScroll()
+                    terminalView.focusAndShowKeyboard()
+                }
                 scheduleRender()
-                terminalView.focusAndShowKeyboard()
             }
         }
     }
 
     override fun onTabConfirmHostKey(tab: TerminalTab, message: String): Boolean =
-        SshDialogs.confirmHostKeyBlocking(this, { tab.isClosed }, message)
+        SshDialogs.confirmHostKeyBlocking(this, { tab.isClosed || isFinishing || isDestroyed }, message)
 
     override fun onTabPromptSecret(tab: TerminalTab, title: String, prompt: String): String? =
-        SshDialogs.promptSecretBlocking(this, { tab.isClosed }, title, prompt)
+        SshDialogs.promptSecretBlocking(this, { tab.isClosed || isFinishing || isDestroyed }, title, prompt)
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
@@ -1059,9 +1359,13 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
     }
 
     override fun onDestroy() {
-        tabs.forEach { it.close() }
-        tabs.clear()
-        updateKeepAlive()
+        networkMonitor.stop()
+        SessionRegistry.detachUi(this)
+        // Keep live SSH sessions & scrollback alive in SessionRegistry when backgrounded or recreated.
+        if (isFinishing && SessionRegistry.activeSshCount() == 0) {
+            SessionRegistry.closeAllTabs()
+            updateKeepAlive()
+        }
         super.onDestroy()
     }
 }

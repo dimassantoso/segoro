@@ -1,5 +1,6 @@
 package com.segoro.terminal.session
 
+import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.ChannelShell
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
@@ -13,6 +14,12 @@ import java.nio.charset.StandardCharsets
 import java.security.Security
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+
+data class JumpHopConfig(
+    val target: SshTarget,
+    val privateKeyBytes: ByteArray? = null,
+    val password: String? = null
+)
 
 data class SshTarget(
     val user: String,
@@ -41,8 +48,8 @@ class TerminalSessionManager(
 ) {
     companion object {
         private const val CONNECT_TIMEOUT_MS = 15_000
-        private const val KEEPALIVE_INTERVAL_MS = 30_000
-        private const val KEEPALIVE_MAX_COUNT = 6 // tolerate ~3 min without network
+        private const val KEEPALIVE_INTERVAL_MS = 15_000
+        private const val KEEPALIVE_MAX_COUNT = 12 // tolerate ~3 min without network
         private const val LOCAL_DONE_MARKER = "\u001B]9;SEGORO_DONE\u0007"
         private val VALID_HOST_REGEX = Regex("""^[A-Za-z0-9._:\-\[\]]{1,253}$""")
         private val VALID_USER_REGEX = Regex("""^[A-Za-z0-9._\-]{1,64}$""")
@@ -134,6 +141,7 @@ class TerminalSessionManager(
     @Volatile private var localProcess: Process? = null
     @Volatile private var localIn: OutputStream? = null
 
+    @Volatile private var sshJumpSession: Session? = null
     @Volatile private var sshSession: Session? = null
     @Volatile private var sshChannel: ChannelShell? = null
     @Volatile private var sshIn: OutputStream? = null
@@ -257,15 +265,28 @@ class TerminalSessionManager(
         }
     }
 
+    fun openSftpChannel(): ChannelSftp? {
+        val sess = sshSession ?: return null
+        if (!sess.isConnected) return null
+        return runCatching {
+            val ch = sess.openChannel("sftp") as ChannelSftp
+            ch.connect(CONNECT_TIMEOUT_MS)
+            ch
+        }.getOrNull()
+    }
+
     fun connectSsh(
         target: SshTarget,
         initialPassword: String? = null,
         privateKeyPem: String? = null,
         privateKeyBytes: ByteArray? = null,
-        keyPassphrase: String? = null
+        keyPassphrase: String? = null,
+        jumpHop: JumpHopConfig? = null,
+        localForwards: List<LocalForward> = emptyList()
     ) {
         if (connecting) {
             privateKeyBytes?.fill(0)
+            jumpHop?.privateKeyBytes?.fill(0)
             listener.onTerminalBytes("\r\n[ssh] Connection already in progress.\r\n", isSshStream = false)
             return
         }
@@ -274,6 +295,7 @@ class TerminalSessionManager(
         listener.onTerminalBytes("\r\n[ssh] Connecting to ${target.display()}...\r\n", isSshStream = false)
 
         ioExecutor.execute {
+            var jumpSession: Session? = null
             var session: Session? = null
             var channel: ChannelShell? = null
             var established = false
@@ -285,19 +307,55 @@ class TerminalSessionManager(
 
             try {
                 ensureModernCryptoProvider()
-                val jsch = JSch()
 
                 val knownHosts = File(appFilesDir, "known_hosts")
                 if (!knownHosts.exists()) {
                     knownHosts.createNewFile()
                 }
+
+                var connectHost = target.host
+                var connectPort = target.port
+                var hostKeyAlias: String? = null
+
+                if (jumpHop != null) {
+                    listener.onTerminalBytes("[ssh] Opening jump host ${jumpHop.target.display()}...\r\n", isSshStream = false)
+                    val jumpJsch = JSch()
+                    jumpJsch.setKnownHosts(knownHosts.absolutePath)
+                    if (jumpHop.privateKeyBytes != null) {
+                        jumpJsch.addIdentity("segoro-jump-key", jumpHop.privateKeyBytes, null, null)
+                    }
+                    val js = jumpJsch.getSession(jumpHop.target.user, jumpHop.target.host, jumpHop.target.port)
+                    jumpSession = js
+                    js.setConfig("StrictHostKeyChecking", "ask")
+                    js.setConfig("PreferredAuthentications", "publickey,keyboard-interactive,password")
+                    js.setServerAliveInterval(KEEPALIVE_INTERVAL_MS)
+                    js.setServerAliveCountMax(KEEPALIVE_MAX_COUNT)
+                    val jumpPwBytes = jumpHop.password?.takeIf { it.isNotEmpty() }?.toByteArray(StandardCharsets.UTF_8)
+                    if (jumpPwBytes != null) {
+                        js.setPassword(jumpPwBytes)
+                        jumpPwBytes.fill(0)
+                    }
+                    js.userInfo = buildUserInfo(jumpHop.password, null, "Jump Host Password")
+                    js.connect(CONNECT_TIMEOUT_MS)
+                    sshJumpSession = js
+
+                    val ephemPort = js.setPortForwardingL("127.0.0.1", 0, target.host, target.port)
+                    connectHost = "127.0.0.1"
+                    connectPort = ephemPort
+                    hostKeyAlias = "[${target.host}]:${target.port}"
+                }
+
+                val jsch = JSch()
                 jsch.setKnownHosts(knownHosts.absolutePath)
 
                 if (keyBytes != null) {
                     jsch.addIdentity("segoro-key", keyBytes, null, passBytes)
                 }
 
-                session = jsch.getSession(target.user, target.host, target.port)
+                session = jsch.getSession(target.user, connectHost, connectPort)
+                if (hostKeyAlias != null) {
+                    session.setHostKeyAlias(hostKeyAlias)
+                }
                 session.setConfig("StrictHostKeyChecking", "ask")
                 session.setConfig("PreferredAuthentications", "publickey,keyboard-interactive,password")
                 session.setServerAliveInterval(KEEPALIVE_INTERVAL_MS)
@@ -307,56 +365,25 @@ class TerminalSessionManager(
                     session.setPassword(initPwBytes)
                 }
 
-                session.userInfo = object : UserInfo, UIKeyboardInteractive {
-                    private var passwordValue: String? = initialPassword
+                session.userInfo = buildUserInfo(initialPassword, keyPassphrase, "SSH Password")
+                session.connect(CONNECT_TIMEOUT_MS)
 
-                    override fun getPassword(): String? = passwordValue
-                    override fun getPassphrase(): String? = keyPassphrase
-
-                    override fun promptYesNo(message: String): Boolean {
-                        return listener.onConfirmHostKey(message)
-                    }
-
-                    override fun promptPassphrase(message: String): Boolean = !keyPassphrase.isNullOrEmpty()
-
-                    override fun promptPassword(message: String): Boolean {
-                        if (!passwordValue.isNullOrEmpty()) return true
-                        val entered = listener.onPromptSecret("SSH Password", message)
-                        passwordValue = entered
-                        return entered != null
-                    }
-
-                    override fun showMessage(message: String) {
-                        listener.onTerminalBytes(message.replace("\n", "\r\n") + "\r\n", isSshStream = true)
-                    }
-
-                    override fun promptKeyboardInteractive(
-                        destination: String?,
-                        name: String?,
-                        instruction: String?,
-                        prompt: Array<String>?,
-                        echo: BooleanArray?
-                    ): Array<String>? {
-                        if (prompt == null || prompt.isEmpty()) return emptyArray()
-                        if (prompt.size == 1 && (echo == null || !echo[0]) && !passwordValue.isNullOrEmpty()) {
-                            val pw = passwordValue!!
-                            passwordValue = null
-                            return arrayOf(pw)
+                for (fwd in localForwards) {
+                    if (fwd.localPort in 1024..65535 && fwd.remotePort in 1..65535) {
+                        runCatching {
+                            session.setPortForwardingL("127.0.0.1", fwd.localPort, fwd.remoteHost, fwd.remotePort)
+                            listener.onTerminalBytes(
+                                "[ssh] Forwarding 127.0.0.1:${fwd.localPort} -> ${fwd.remoteHost}:${fwd.remotePort}\r\n",
+                                isSshStream = false
+                            )
+                        }.onFailure { err ->
+                            listener.onTerminalBytes(
+                                "[ssh] Forward failed (${fwd.specString()}): ${err.message}\r\n",
+                                isSshStream = false
+                            )
                         }
-                        val responses = Array(prompt.size) { "" }
-                        for (idx in prompt.indices) {
-                            val label = prompt[idx].ifBlank { "Authentication" }
-                            val answer = listener.onPromptSecret(
-                                name?.ifBlank { "SSH Login" } ?: "SSH Login",
-                                label
-                            ) ?: return null
-                            responses[idx] = answer
-                        }
-                        return responses
                     }
                 }
-
-                session.connect(CONNECT_TIMEOUT_MS)
 
                 channel = session.openChannel("shell") as ChannelShell
                 channel.setPty(true)
@@ -376,12 +403,10 @@ class TerminalSessionManager(
                 established = true
                 listener.onStatusChanged(sshLabel)
 
-                // Decoder keeps multi-byte characters intact across read boundaries
                 val reader = InputStreamReader(input, StandardCharsets.UTF_8)
                 val buf = CharArray(4096)
                 while (true) {
                     val n = reader.read(buf)
-                    // Stop once the user disconnected so late output can't land on the local prompt
                     if (n < 0 || sshSession !== session) break
                     if (n > 0) listener.onTerminalBytes(String(buf, 0, n), isSshStream = true)
                 }
@@ -394,19 +419,23 @@ class TerminalSessionManager(
                 }
             } finally {
                 keyBytes?.fill(0)
+                jumpHop?.privateKeyBytes?.fill(0)
                 passBytes?.fill(0)
                 initPwBytes?.fill(0)
                 connecting = false
                 runCatching { channel?.disconnect() }
                 runCatching { session?.disconnect() }
+                runCatching { jumpSession?.disconnect() }
                 if (!established) {
                     sshChannel = null
                     sshSession = null
+                    sshJumpSession = null
                     sshIn = null
                     listener.onLocalCommandFinished()
                 } else if (sshSession === session) {
                     sshChannel = null
                     sshSession = null
+                    sshJumpSession = null
                     sshIn = null
                     sshLabel = null
                     listener.onStatusChanged(null, "[ssh] $endReason")
@@ -415,19 +444,74 @@ class TerminalSessionManager(
         }
     }
 
+    private fun buildUserInfo(
+        initialPassword: String?,
+        keyPassphrase: String?,
+        promptTitle: String
+    ): UserInfo = object : UserInfo, UIKeyboardInteractive {
+        private var passwordValue: String? = initialPassword
+
+        override fun getPassword(): String? = passwordValue
+        override fun getPassphrase(): String? = keyPassphrase
+
+        override fun promptYesNo(message: String): Boolean {
+            return listener.onConfirmHostKey(message)
+        }
+
+        override fun promptPassphrase(message: String): Boolean = !keyPassphrase.isNullOrEmpty()
+
+        override fun promptPassword(message: String): Boolean {
+            if (!passwordValue.isNullOrEmpty()) return true
+            val entered = listener.onPromptSecret(promptTitle, message)
+            passwordValue = entered
+            return entered != null
+        }
+
+        override fun showMessage(message: String) {
+            listener.onTerminalBytes(message.replace("\n", "\r\n") + "\r\n", isSshStream = true)
+        }
+
+        override fun promptKeyboardInteractive(
+            destination: String?,
+            name: String?,
+            instruction: String?,
+            prompt: Array<String>?,
+            echo: BooleanArray?
+        ): Array<String>? {
+            if (prompt == null || prompt.isEmpty()) return emptyArray()
+            if (prompt.size == 1 && (echo == null || !echo[0]) && !passwordValue.isNullOrEmpty()) {
+                val pw = passwordValue!!
+                passwordValue = null
+                return arrayOf(pw)
+            }
+            val responses = Array(prompt.size) { "" }
+            for (idx in prompt.indices) {
+                val label = prompt[idx].ifBlank { "Authentication" }
+                val answer = listener.onPromptSecret(
+                    name?.ifBlank { "SSH Login" } ?: "SSH Login",
+                    label
+                ) ?: return null
+                responses[idx] = answer
+            }
+            return responses
+        }
+    }
+
     fun disconnectSsh(silent: Boolean = false) {
         val label = sshLabel
         val ch = sshChannel
         val sess = sshSession
+        val jumpSess = sshJumpSession
         sshChannel = null
         sshSession = null
+        sshJumpSession = null
         sshIn = null
         sshLabel = null
-        if (ch != null || sess != null) {
-            // Own thread: shutdown() interrupts ioExecutor before a queued disconnect could finish
+        if (ch != null || sess != null || jumpSess != null) {
             Thread {
                 runCatching { ch?.disconnect() }
                 runCatching { sess?.disconnect() }
+                runCatching { jumpSess?.disconnect() }
             }.start()
             val message = if (!silent && label != null) "[ssh] Disconnected from $label." else null
             listener.onStatusChanged(null, message)

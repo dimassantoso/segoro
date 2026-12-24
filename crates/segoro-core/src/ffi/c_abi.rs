@@ -5,6 +5,7 @@ use std::panic::catch_unwind;
 use crate::ffi::frame::render_frame_string;
 use crate::mobile_bridge::MobileTerminalBridge;
 use crate::profiles::{MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS};
+use crate::ssh::parse_ssh_config_text;
 use crate::terminal::MAX_SEARCH_MATCHES;
 
 const MAX_FFI_INPUT_BYTES: usize = 64 * 1024;
@@ -317,6 +318,100 @@ pub extern "C" fn segoro_profile_names_json() -> *mut c_char {
     res.unwrap_or(std::ptr::null_mut())
 }
 
+/// Parse OpenSSH `~/.ssh/config` text into a JSON array of validated host records.
+/// Free with `segoro_string_free`.
+///
+/// # Safety
+/// `config_utf8` must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn segoro_parse_ssh_config_json(
+    config_utf8: *const c_char,
+) -> *mut c_char {
+    if config_utf8.is_null() {
+        return std::ptr::null_mut();
+    }
+    let res = catch_unwind(|| {
+        let Ok(text) = CStr::from_ptr(config_utf8).to_str() else {
+            return std::ptr::null_mut();
+        };
+        let hosts = parse_ssh_config_text(text);
+        let mut json = String::with_capacity(hosts.len() * 128 + 4);
+        json.push('[');
+        for (i, h) in hosts.iter().enumerate() {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str("{\"alias\":");
+            json.push_str(&json_escape(&h.alias));
+            json.push_str(",\"hostname\":");
+            if let Some(ref hn) = h.hostname {
+                json.push_str(&json_escape(hn));
+            } else {
+                json.push_str("null");
+            }
+            json.push_str(",\"user\":");
+            if let Some(ref u) = h.user {
+                json.push_str(&json_escape(u));
+            } else {
+                json.push_str("null");
+            }
+            json.push_str(&format!(",\"port\":{},\"proxy_jump\":", h.port));
+            if let Some(ref pj) = h.proxy_jump {
+                json.push_str(&json_escape(pj));
+            } else {
+                json.push_str("null");
+            }
+            json.push_str(",\"local_forwards\":[");
+            for (fi, f) in h.local_forwards.iter().enumerate() {
+                if fi > 0 {
+                    json.push(',');
+                }
+                json.push_str(&format!(
+                    "{{\"local_port\":{},\"remote_host\":{},\"remote_port\":{}}}",
+                    f.local_port,
+                    json_escape(&f.remote_host),
+                    f.remote_port
+                ));
+            }
+            json.push_str("]}");
+        }
+        json.push(']');
+        CString::new(json)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    });
+    res.unwrap_or(std::ptr::null_mut())
+}
+
+/// Format clipboard text with bracketed paste protection (`\x1b[200~...\x1b[201~` when `?2004h` is active,
+/// stripping embedded `\x1b[201~` escapes). Free with `segoro_string_free`.
+///
+/// # Safety
+/// `handle` must be valid and `text_utf8` must be a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn segoro_format_paste(
+    handle: *mut SegoroHandle,
+    text_utf8: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() || text_utf8.is_null() {
+        return std::ptr::null_mut();
+    }
+    let res = catch_unwind(|| {
+        let Ok(raw) = CStr::from_ptr(text_utf8).to_str() else {
+            return std::ptr::null_mut();
+        };
+        if raw.len() > MAX_FFI_INPUT_BYTES {
+            return std::ptr::null_mut();
+        }
+        let bytes = (*handle).bridge.emulator.format_paste(raw);
+        let formatted = String::from_utf8_lossy(&bytes).into_owned();
+        CString::new(formatted)
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut())
+    });
+    res.unwrap_or(std::ptr::null_mut())
+}
+
 /// # Safety
 /// `ptr` must be null or a string returned by `segoro_*` C-ABI functions.
 #[no_mangle]
@@ -342,9 +437,30 @@ mod ffi_tests {
             let frame_ptr = segoro_render_frame(h, 0);
             assert!(!frame_ptr.is_null());
             let frame_str = CStr::from_ptr(frame_ptr).to_str().unwrap();
-            assert!(frame_str.starts_with("60,20,5,0,1,0,0,0,000000\n"));
+            assert!(frame_str.starts_with("60,20,5,0,1,0,0,0,000000,0,0,"));
             assert!(frame_str.contains("hello"));
             segoro_string_free(frame_ptr);
+
+            // Bracketed paste formatting
+            let bp_on = b"\x1b[?2004h";
+            segoro_feed_bytes(h, bp_on.as_ptr(), bp_on.len());
+            let raw_paste = CString::new("a\x1b[201~b").unwrap();
+            let pasted_ptr = segoro_format_paste(h, raw_paste.as_ptr());
+            assert!(!pasted_ptr.is_null());
+            assert_eq!(
+                CStr::from_ptr(pasted_ptr).to_str().unwrap(),
+                "\x1b[200~ab\x1b[201~"
+            );
+            segoro_string_free(pasted_ptr);
+
+            // SSH config JSON parser
+            let ssh_cfg = CString::new("Host prod\n  HostName 10.0.0.8\n  User ops\n  Port 2222\n").unwrap();
+            let cfg_ptr = segoro_parse_ssh_config_json(ssh_cfg.as_ptr());
+            assert!(!cfg_ptr.is_null());
+            let cfg_str = CStr::from_ptr(cfg_ptr).to_str().unwrap();
+            assert!(cfg_str.contains("\"alias\":\"prod\""));
+            assert!(cfg_str.contains("\"port\":2222"));
+            segoro_string_free(cfg_ptr);
 
             // Profile switching + names
             let names_ptr = segoro_profile_names_json();

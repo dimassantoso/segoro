@@ -1,5 +1,6 @@
 import Crypto
 import Foundation
+import LocalAuthentication
 import Security
 
 struct StoredKeyMeta: Codable, Identifiable, Equatable {
@@ -8,10 +9,41 @@ struct StoredKeyMeta: Codable, Identifiable, Equatable {
     let publicKeyOpenSsh: String
     let fingerprint: String
     let createdAtMs: Int64
+    let requireBiometric: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, publicKeyOpenSsh, fingerprint, createdAtMs, requireBiometric
+    }
+
+    init(
+        id: String,
+        name: String,
+        publicKeyOpenSsh: String,
+        fingerprint: String,
+        createdAtMs: Int64,
+        requireBiometric: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.publicKeyOpenSsh = publicKeyOpenSsh
+        self.fingerprint = fingerprint
+        self.createdAtMs = createdAtMs
+        self.requireBiometric = requireBiometric
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        publicKeyOpenSsh = try c.decode(String.self, forKey: .publicKeyOpenSsh)
+        fingerprint = try c.decode(String.self, forKey: .fingerprint)
+        createdAtMs = try c.decode(Int64.self, forKey: .createdAtMs)
+        requireBiometric = try c.decodeIfPresent(Bool.self, forKey: .requireBiometric) ?? false
+    }
 }
 
 /// Generates and manages Ed25519 SSH keys stored securely in the iOS Keychain
-/// (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
+/// (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) with optional Face ID / Touch ID gating.
 final class KeychainKeyManager: ObservableObject {
     private static let service = "com.segoro.terminal.sshkeys"
     private static let metaStorageKey = "segoro_key_meta_v1"
@@ -33,7 +65,33 @@ final class KeychainKeyManager: ObservableObject {
         keys = decoded
     }
 
-    func generateEd25519(name: String) -> Result<StoredKeyMeta, Error> {
+    func findMeta(id: String) -> StoredKeyMeta? {
+        keys.first { $0.id == id }
+    }
+
+    func setRequireBiometric(id: String, required: Bool) {
+        let updated = keys.map { k in
+            k.id == id
+                ? StoredKeyMeta(id: k.id, name: k.name, publicKeyOpenSsh: k.publicKeyOpenSsh, fingerprint: k.fingerprint, createdAtMs: k.createdAtMs, requireBiometric: required)
+                : k
+        }
+        saveMeta(updated)
+    }
+
+    static func authenticateBiometric(reason: String) async -> Bool {
+        let ctx = LAContext()
+        var err: NSError?
+        guard ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) else {
+            return true
+        }
+        return await withCheckedContinuation { continuation in
+            ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, _ in
+                continuation.resume(returning: success)
+            }
+        }
+    }
+
+    func generateEd25519(name: String, requireBiometric: Bool = false) -> Result<StoredKeyMeta, Error> {
         if keys.count >= Self.maxKeys {
             return .failure(SshValidationError.invalid("Key limit (\(Self.maxKeys)) reached"))
         }
@@ -60,7 +118,8 @@ final class KeychainKeyManager: ObservableObject {
             name: finalName,
             publicKeyOpenSsh: pubLine,
             fingerprint: fingerprint,
-            createdAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+            createdAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+            requireBiometric: requireBiometric
         )
         var next = keys
         next.insert(meta, at: 0)
@@ -123,8 +182,6 @@ final class KeychainKeyManager: ObservableObject {
         }
     }
 
-    /// Encode Ed25519 public key in RFC 8709 OpenSSH wire format:
-    /// uint32(11) || "ssh-ed25519" || uint32(32) || rawPublicKey
     static func openSshEd25519WireBlob(rawPublicKey: Data) -> Data {
         var out = Data()
         let keyType = Data("ssh-ed25519".utf8)

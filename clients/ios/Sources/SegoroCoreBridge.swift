@@ -30,6 +30,21 @@ struct SearchHit: Decodable, Identifiable, Equatable {
     let len: Int
 }
 
+struct ParsedSshConfigForward: Decodable, Equatable {
+    let local_port: Int
+    let remote_host: String
+    let remote_port: Int
+}
+
+struct ParsedSshConfigHost: Decodable, Equatable {
+    let alias: String
+    let hostname: String?
+    let user: String?
+    let port: Int
+    let proxy_jump: String?
+    let local_forwards: [ParsedSshConfigForward]
+}
+
 final class SegoroCoreBridge: @unchecked Sendable {
     private let lock = NSLock()
     private var handle: OpaquePointer?
@@ -141,6 +156,28 @@ final class SegoroCoreBridge: @unchecked Sendable {
             defer { segoro_string_free(ptr) }
             let jsonStr = String(cString: ptr)
             return try? JSONDecoder().decode(AutocompleteResponse.self, from: Data(jsonStr.utf8))
+        }
+    }
+
+    func formatPaste(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let h = handle else { return text }
+        return text.withCString { cstr in
+            guard let ptr = segoro_format_paste(h, cstr) else { return text }
+            defer { segoro_string_free(ptr) }
+            return String(cString: ptr)
+        }
+    }
+
+    static func parseSshConfig(_ configText: String) -> [ParsedSshConfigHost] {
+        guard !configText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        return configText.withCString { cstr in
+            guard let ptr = segoro_parse_ssh_config_json(cstr) else { return [] }
+            defer { segoro_string_free(ptr) }
+            let jsonStr = String(cString: ptr)
+            return (try? JSONDecoder().decode([ParsedSshConfigHost].self, from: Data(jsonStr.utf8))) ?? []
         }
     }
 }

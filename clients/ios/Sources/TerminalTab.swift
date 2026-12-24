@@ -20,9 +20,15 @@ final class TerminalTab: ObservableObject, Identifiable {
     @Published var safetyWarning: SafetyWarning?
 
     @Published var sshLabel: String?
+    @Published var remoteTitle: String?
     @Published var isConnecting = false
     @Published var lastSshTarget: SshTarget?
     @Published var lastKeyId: String?
+    @Published var lastJumpHostId: String?
+    @Published var lastLocalForwards: [LocalForward] = []
+    @Published var lastAutoReconnect: Bool = true
+    var reconnectAttempts: Int = 0
+    private var lastBellCount: UInt64 = 0
 
     @Published var scrollBack: Int = 0
     @Published var searchHits: [SearchHit] = []
@@ -74,6 +80,13 @@ final class TerminalTab: ObservableObject, Identifiable {
         }
         let encoded = bridge.renderFrame(scrollBack: scrollBack)
         if let parsed = FrameParser.parse(encoded) {
+            if parsed.bellCount > lastBellCount {
+                lastBellCount = parsed.bellCount
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+            if sshLabel != nil && !parsed.title.isEmpty && parsed.title != "zsh" {
+                remoteTitle = parsed.title
+            }
             if scrollBack > parsed.scrollbackLen {
                 scrollBack = parsed.scrollbackLen
             }
@@ -141,11 +154,18 @@ final class TerminalTab: ObservableObject, Identifiable {
         target: SshTarget,
         password: String?,
         privateKey: Curve25519.Signing.PrivateKey?,
-        keyId: String?
+        keyId: String?,
+        jumpHop: JumpHopConfig? = nil,
+        jumpHostId: String? = nil,
+        localForwards: [LocalForward] = [],
+        autoReconnect: Bool = true
     ) {
         guard !isConnecting else { return }
         lastSshTarget = target
         lastKeyId = keyId
+        lastJumpHostId = jumpHostId
+        lastLocalForwards = localForwards
+        lastAutoReconnect = autoReconnect
         isConnecting = true
         currentLine = ""
         suggestions = []
@@ -162,6 +182,8 @@ final class TerminalTab: ObservableObject, Identifiable {
                 target: target,
                 password: password,
                 privateKey: privateKey,
+                jumpHop: jumpHop,
+                localForwards: localForwards,
                 cols: currentCols,
                 rows: currentRows,
                 onConfirmHostKey: { [weak self] title, message in
@@ -180,6 +202,7 @@ final class TerminalTab: ObservableObject, Identifiable {
                         guard let self else { return }
                         self.bridge.clear()
                         self.isConnecting = false
+                        self.reconnectAttempts = 0
                         self.sshLabel = label
                         self.scrollBack = 0
                         self.syncView()
@@ -191,6 +214,7 @@ final class TerminalTab: ObservableObject, Identifiable {
                         let wasConnected = self.sshLabel != nil
                         self.isConnecting = false
                         self.sshLabel = nil
+                        self.remoteTitle = nil
                         if wasConnected {
                             self.bridge.feed(Self.resetAfterSsh)
                         }
@@ -201,6 +225,10 @@ final class TerminalTab: ObservableObject, Identifiable {
                 }
             )
         }
+    }
+
+    func formatPaste(_ text: String) -> String {
+        bridge.formatPaste(text)
     }
 
     func disconnectSsh() {

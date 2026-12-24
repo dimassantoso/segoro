@@ -1,7 +1,9 @@
 package com.segoro.terminal.core
 
 import android.graphics.Color
+import android.util.Base64
 import org.json.JSONArray
+import java.nio.charset.StandardCharsets
 
 data class RenderRun(
     val text: String,
@@ -28,6 +30,10 @@ class ParsedFrame(
     val altScreen: Boolean,
     val mouseMode: Int,
     val defaultBg: Int,
+    val appCursorKeys: Boolean,
+    val bracketedPaste: Boolean,
+    val bellCount: Long,
+    val title: String,
     val lines: List<List<RenderRun>>
 ) {
     val rowTexts: List<String> = lines.map { runs -> runs.joinToString("") { it.text } }
@@ -58,6 +64,15 @@ object FrameParser {
         val defaultBg = headerParts.getOrNull(8)?.takeIf { it.length == 6 }
             ?.let { parseHexRgb(it, 0, DEFAULT_BG) }
             ?: DEFAULT_BG
+        val modeFlags = headerParts.getOrNull(9)?.toIntOrNull() ?: 0
+        val appCursorKeys = (modeFlags and 1) != 0
+        val bracketedPaste = (modeFlags and 2) != 0
+        val bellCount = headerParts.getOrNull(10)?.toLongOrNull() ?: 0L
+        val title = headerParts.getOrNull(11)?.takeIf { it.isNotEmpty() }?.let { b64 ->
+            runCatching {
+                String(Base64.decode(b64, Base64.DEFAULT), StandardCharsets.UTF_8)
+            }.getOrDefault("")
+        } ?: ""
 
         val lines = ArrayList<List<RenderRun>>(rows)
         var pos = firstNl + 1
@@ -74,7 +89,8 @@ object FrameParser {
         }
         return ParsedFrame(
             cols, rows, cursorCol, cursorRow, cursorVisible,
-            scrollbackLen, altScreen, mouseMode, defaultBg, lines
+            scrollbackLen, altScreen, mouseMode, defaultBg,
+            appCursorKeys, bracketedPaste, bellCount, title, lines
         )
     }
 

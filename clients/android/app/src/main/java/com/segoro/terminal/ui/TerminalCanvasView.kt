@@ -95,6 +95,10 @@ class TerminalCanvasView(
     private var isDragging = false
     private var lastTouchY = 0f
 
+    private var lastBellCount: Long = 0L
+    private var bellFlashUntilMs: Long = 0L
+    private var altScrollAccumPx: Float = 0f
+
     @Volatile private var frame: ParsedFrame? = null
     private var searchHits: List<SearchHit> = emptyList()
     private var activeSearchIndex: Int = -1
@@ -240,6 +244,11 @@ class TerminalCanvasView(
     fun currentCols(): Int = gridCols
     fun currentRows(): Int = gridRows
     fun currentScrollBack(): Int = scrollBack
+    fun currentFrame(): ParsedFrame? = frame
+
+    fun syncBellBaseline(bellCount: Long) {
+        lastBellCount = bellCount
+    }
 
     fun resetScroll() {
         clearSelection()
@@ -257,10 +266,19 @@ class TerminalCanvasView(
 
     fun updateFrame(encoded: String) {
         if (encoded.isEmpty() || selection() != null) return
-        frame = FrameParser.parse(encoded)
-        val maxSb = frame?.scrollbackLen ?: 0
-        if (scrollBack > maxSb) {
-            scrollBack = maxSb
+        val parsed = FrameParser.parse(encoded)
+        frame = parsed
+        if (parsed != null) {
+            if (parsed.bellCount > lastBellCount) {
+                lastBellCount = parsed.bellCount
+                bellFlashUntilMs = android.os.SystemClock.uptimeMillis() + 140L
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                postDelayed({ invalidate() }, 150L)
+            }
+            val maxSb = parsed.scrollbackLen
+            if (scrollBack > maxSb) {
+                scrollBack = maxSb
+            }
         }
         invalidate()
     }
@@ -471,13 +489,15 @@ class TerminalCanvasView(
             MotionEvent.ACTION_DOWN -> {
                 lastTouchY = event.y
                 scrollAccumPx = 0f
+                altScrollAccumPx = 0f
                 isDragging = false
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
                 val dy = event.y - lastTouchY
                 lastTouchY = event.y
-                val maxSb = frame?.scrollbackLen ?: 0
+                val f = frame
+                val maxSb = f?.scrollbackLen ?: 0
                 if (maxSb > 0 && (isDragging || abs(dy) > 4f)) {
                     isDragging = true
                     scrollAccumPx += dy
@@ -488,6 +508,28 @@ class TerminalCanvasView(
                         if (next != scrollBack) {
                             scrollBack = next
                             inputListener.onScrollChanged(scrollBack)
+                        }
+                    }
+                } else if (f != null && maxSb == 0 && (f.mouseMode > 0 || f.altScreen) && (isDragging || abs(dy) > 6f)) {
+                    isDragging = true
+                    altScrollAccumPx += dy
+                    val ticks = (altScrollAccumPx / lineHeight).toInt()
+                    if (ticks != 0) {
+                        altScrollAccumPx -= ticks * lineHeight
+                        val scrollUp = ticks > 0
+                        val count = abs(ticks).coerceAtMost(5)
+                        val (row, col) = cellAt(event.x, event.y)
+                        val col1 = (col + 1).coerceAtLeast(1)
+                        val row1 = (row + 1).coerceAtLeast(1)
+                        repeat(count) {
+                            if (f.mouseMode == 2) {
+                                val btn = if (scrollUp) 64 else 65
+                                inputListener.onSpecialKey("\u001B[<$btn;$col1;${row1}M")
+                            } else if (f.appCursorKeys) {
+                                inputListener.onSpecialKey(if (scrollUp) "\u001BOA" else "\u001BOB")
+                            } else {
+                                inputListener.onSpecialKey(if (scrollUp) "\u001B[A" else "\u001B[B")
+                            }
                         }
                     }
                 }
@@ -553,19 +595,23 @@ class TerminalCanvasView(
                 return true
             }
             KeyEvent.KEYCODE_DPAD_UP -> {
-                inputListener.onSpecialKey("\u001B[A")
+                val seq = if (frame?.appCursorKeys == true) "\u001BOA" else "\u001B[A"
+                inputListener.onSpecialKey(seq)
                 return true
             }
             KeyEvent.KEYCODE_DPAD_DOWN -> {
-                inputListener.onSpecialKey("\u001B[B")
+                val seq = if (frame?.appCursorKeys == true) "\u001BOB" else "\u001B[B"
+                inputListener.onSpecialKey(seq)
                 return true
             }
             KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                inputListener.onSpecialKey("\u001B[C")
+                val seq = if (frame?.appCursorKeys == true) "\u001BOC" else "\u001B[C"
+                inputListener.onSpecialKey(seq)
                 return true
             }
             KeyEvent.KEYCODE_DPAD_LEFT -> {
-                inputListener.onSpecialKey("\u001B[D")
+                val seq = if (frame?.appCursorKeys == true) "\u001BOD" else "\u001B[D"
+                inputListener.onSpecialKey(seq)
                 return true
             }
         }
@@ -587,6 +633,10 @@ class TerminalCanvasView(
         val f = frame
         val canvasBg = f?.defaultBg ?: TerminalTheme.BG_GROUND
         canvas.drawColor(canvasBg)
+        if (android.os.SystemClock.uptimeMillis() < bellFlashUntilMs) {
+            bgPaint.color = 0x22FFFFFF
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
+        }
         if (f == null) return
 
         val startAbsLine = if (f.altScreen) 0 else (f.scrollbackLen - scrollBack).coerceAtLeast(0)

@@ -12,6 +12,7 @@ struct TerminalTextView: UIViewRepresentable {
     let linkColor: UIColor
     let onTap: () -> Void
     let onMouseTap: (_ col1: Int, _ row1: Int, _ sgr: Bool) -> Void
+    let onAltScroll: (_ ticks: Int, _ col1: Int, _ row1: Int) -> Void
     let onFontSizeChanged: (CGFloat) -> Void
     let onGridResize: (_ cols: Int, _ rows: Int) -> Void
 
@@ -38,12 +39,17 @@ struct TerminalTextView: UIViewRepresentable {
         let pinch = UIPinchGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePinch(_:)))
         view.addGestureRecognizer(pinch)
 
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handlePan(_:)))
+        pan.delegate = context.coordinator
+        view.addGestureRecognizer(pan)
+
         return view
     }
 
     func updateUIView(_ view: SelectableTerminalView, context: Context) {
         context.coordinator.onTap = onTap
         context.coordinator.onMouseTap = onMouseTap
+        context.coordinator.onAltScroll = onAltScroll
         context.coordinator.onFontSizeChanged = onFontSizeChanged
         context.coordinator.baseFontSize = fontSize
         context.coordinator.currentFrame = frame
@@ -114,9 +120,11 @@ struct TerminalTextView: UIViewRepresentable {
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var onTap: () -> Void = {}
         var onMouseTap: (_ col1: Int, _ row1: Int, _ sgr: Bool) -> Void = { _, _, _ in }
+        var onAltScroll: (_ ticks: Int, _ col1: Int, _ row1: Int) -> Void = { _, _, _ in }
         var onFontSizeChanged: (CGFloat) -> Void = { _ in }
         var baseFontSize: CGFloat = 13
         var pinchStartFontSize: CGFloat = 13
+        var panAccumY: CGFloat = 0
         var currentFrame: ParsedFrame?
         var currentScrollBack: Int = 0
 
@@ -153,6 +161,39 @@ struct TerminalTextView: UIViewRepresentable {
                 }
             default:
                 break
+            }
+        }
+
+        @objc func handlePan(_ gesture: UIPanGestureRecognizer) {
+            guard let view = gesture.view as? SelectableTerminalView,
+                  let f = currentFrame,
+                  currentScrollBack == 0,
+                  f.mouseMode > 0 || f.altScreen,
+                  view.selectedRange.length == 0 else {
+                panAccumY = 0
+                return
+            }
+            if gesture.state == .began {
+                panAccumY = 0
+                return
+            }
+            guard gesture.state == .changed else {
+                panAccumY = 0
+                return
+            }
+            let dy = gesture.translation(in: view).y
+            gesture.setTranslation(.zero, in: view)
+            let font = UIFont.monospacedSystemFont(ofSize: baseFontSize, weight: .regular)
+            let charW = max(1, ("M" as NSString).size(withAttributes: [.font: font]).width)
+            let lineH = max(12, font.lineHeight)
+            panAccumY += dy
+            let ticks = Int(panAccumY / lineH)
+            if ticks != 0 {
+                panAccumY -= CGFloat(ticks) * lineH
+                let pt = gesture.location(in: view)
+                let col1 = max(1, min(f.cols, Int(floor((pt.x - view.textContainerInset.left) / charW)) + 1))
+                let row1 = max(1, min(f.rows, Int(floor((pt.y - view.textContainerInset.top) / lineH)) + 1))
+                onAltScroll(ticks, col1, row1)
             }
         }
 

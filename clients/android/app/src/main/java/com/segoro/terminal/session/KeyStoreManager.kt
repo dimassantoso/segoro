@@ -1,6 +1,12 @@
 package com.segoro.terminal.session
 
+import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Context
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.os.Build
+import android.os.CancellationSignal
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import com.jcraft.jsch.JSch
@@ -23,12 +29,14 @@ data class StoredKeyMeta(
     val name: String,
     val publicKeyOpenSsh: String,
     val fingerprint: String,
-    val createdAtMs: Long
+    val createdAtMs: Long,
+    val requireBiometric: Boolean = false
 )
 
 /**
  * Generates and imports SSH private keys (Ed25519 / PEM / OpenSSH), encrypting key material
  * at rest with an AndroidKeyStore AES-256-GCM master key in app-private storage.
+ * Supports optional platform BiometricPrompt gating before decrypting a key.
  */
 class KeyStoreManager(context: Context) {
     companion object {
@@ -41,6 +49,55 @@ class KeyStoreManager(context: Context) {
         private const val MAX_NAME_LEN = 40
         private const val GCM_TAG_BITS = 128
         private val VALID_ID_REGEX = Regex("""^[A-Za-z0-9_-]{1,64}$""")
+
+        fun authenticateBiometric(
+            activity: Activity,
+            title: String,
+            subtitle: String,
+            onSuccess: () -> Unit,
+            onError: (String) -> Unit
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val builder = BiometricPrompt.Builder(activity)
+                    .setTitle(title)
+                    .setSubtitle(subtitle)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    builder.setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                    )
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    @Suppress("DEPRECATION")
+                    builder.setDeviceCredentialAllowed(true)
+                } else {
+                    builder.setNegativeButton("Cancel", activity.mainExecutor) { _, _ ->
+                        onError("Authentication cancelled")
+                    }
+                }
+                val prompt = builder.build()
+                prompt.authenticate(
+                    CancellationSignal(),
+                    activity.mainExecutor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                            onSuccess()
+                        }
+
+                        override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                            onError(errString?.toString() ?: "Biometric authentication failed")
+                        }
+                    }
+                )
+            } else {
+                val km = activity.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                if (km != null && km.isKeyguardSecure) {
+                    onError("Device credential prompt requires Android 9+")
+                } else {
+                    onSuccess()
+                }
+            }
+        }
     }
 
     private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -61,7 +118,8 @@ class KeyStoreManager(context: Context) {
                     name = obj.optString("name").trim().ifEmpty { "SSH Key" }.take(MAX_NAME_LEN),
                     publicKeyOpenSsh = obj.optString("publicKey"),
                     fingerprint = obj.optString("fingerprint"),
-                    createdAtMs = obj.optLong("createdAtMs", 0L)
+                    createdAtMs = obj.optLong("createdAtMs", 0L),
+                    requireBiometric = obj.optBoolean("requireBiometric", false)
                 )
             )
         }
@@ -70,7 +128,12 @@ class KeyStoreManager(context: Context) {
 
     fun findMeta(id: String): StoredKeyMeta? = listKeys().firstOrNull { it.id == id }
 
-    fun generateEd25519(name: String): Result<StoredKeyMeta> {
+    fun setRequireBiometric(id: String, required: Boolean) {
+        val updated = listKeys().map { if (it.id == id) it.copy(requireBiometric = required) else it }
+        saveMeta(updated)
+    }
+
+    fun generateEd25519(name: String, requireBiometric: Boolean = false): Result<StoredKeyMeta> {
         val cleanName = name.trim().ifEmpty { "segoro-ed25519" }.take(MAX_NAME_LEN)
         if (listKeys().size >= MAX_KEYS) {
             return Result.failure(IllegalStateException("Key limit ($MAX_KEYS) reached"))
@@ -101,7 +164,8 @@ class KeyStoreManager(context: Context) {
                 name = cleanName,
                 publicKeyOpenSsh = publicKey,
                 fingerprint = fingerprint,
-                createdAtMs = System.currentTimeMillis()
+                createdAtMs = System.currentTimeMillis(),
+                requireBiometric = requireBiometric
             )
             val updated = listKeys().toMutableList().apply { add(0, meta) }
             saveMeta(updated)
@@ -114,11 +178,7 @@ class KeyStoreManager(context: Context) {
         }
     }
 
-    /**
-     * Validates and stores an imported PEM / OpenSSH private key encrypted at rest.
-     * Ownership of [rawKeyBytes] is taken and the array is zeroed before returning.
-     */
-    fun importPrivateKey(name: String, rawKeyBytes: ByteArray): Result<StoredKeyMeta> {
+    fun importPrivateKey(name: String, rawKeyBytes: ByteArray, requireBiometric: Boolean = false): Result<StoredKeyMeta> {
         var keyPair: KeyPair? = null
         var validationCopy: ByteArray? = null
         return try {
@@ -132,7 +192,6 @@ class KeyStoreManager(context: Context) {
 
             TerminalSessionManager.ensureModernCryptoProvider()
             val jsch = JSch()
-            // Validate key structure with JSch before storing.
             validationCopy = rawKeyBytes.copyOf()
             keyPair = KeyPair.load(jsch, validationCopy, null)
             val publicKey = if (!keyPair.isEncrypted) {
@@ -158,7 +217,8 @@ class KeyStoreManager(context: Context) {
                 name = cleanName,
                 publicKeyOpenSsh = publicKey,
                 fingerprint = fingerprint,
-                createdAtMs = System.currentTimeMillis()
+                createdAtMs = System.currentTimeMillis(),
+                requireBiometric = requireBiometric
             )
             val updated = listKeys().toMutableList().apply { add(0, meta) }
             saveMeta(updated)
@@ -255,6 +315,7 @@ class KeyStoreManager(context: Context) {
                     .put("publicKey", k.publicKeyOpenSsh)
                     .put("fingerprint", k.fingerprint)
                     .put("createdAtMs", k.createdAtMs)
+                    .put("requireBiometric", k.requireBiometric)
             )
         }
         prefs.edit().putString(KEY_META_JSON, arr.toString()).apply()
