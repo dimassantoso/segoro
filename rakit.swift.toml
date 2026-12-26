@@ -1,0 +1,35 @@
+# SwiftPM / Linux-capable iOS build manifest for rakit (requires rakit with ios.mode = "swift").
+# Requires a user-installed Darwin Swift SDK (e.g. `xtool setup <Xcode.xip>`) and optional `xactool`
+# for Assets.xcassets (or set app.icon and remove assets_catalog).
+# Example:
+#   rakit build ios --release --unsigned --manifest rakit.swift.toml --out build/rakit
+
+[app]
+name = "Segoro"
+bundle_id = "com.segoro.terminal"
+version = "0.0.2"
+version_code = 2
+
+[rust]
+path = "crates/segoro-core"
+
+[android]
+min_sdk = 26
+target_sdk = 34
+sources = ["clients/android/app/src/main/java"]
+resources = "clients/android/app/src/main/res"
+manifest = "clients/android/app/src/main/AndroidManifest.xml"
+jars = ["build/android-libs/jsch.jar", "build/android-libs/bcprov.jar"]
+
+[android.signing]
+keystore = "build/release.keystore"
+key_alias = "segoro"
+password_env = "ANDROID_KEYSTORE_PASSWORD"
+
+[ios]
+mode = "swift"
+package = "clients/ios"
+product = "Segoro"
+min_version = "17.0"
+assets_catalog = "clients/ios/Resources/Assets.xcassets"
+info_plist = "clients/ios/Info.plist"
