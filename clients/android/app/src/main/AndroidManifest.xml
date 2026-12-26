@@ -15,7 +15,7 @@
         android:label="Segoro"
         android:supportsRtl="true"
         android:usesCleartextTraffic="false"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        android:theme="@style/Theme.Segoro">
         <activity
             android:name=".MainActivity"
             android:exported="true"

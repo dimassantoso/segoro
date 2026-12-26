@@ -181,6 +181,8 @@ struct SshConnectSheet: View {
                     .font(.system(size: 14))
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Color.black)
             .navigationTitle("SSH")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

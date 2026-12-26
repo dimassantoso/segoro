@@ -66,8 +66,9 @@ fn is_wide(cp: u32) -> bool {
         0x1100..=0x115F
             | 0x231A..=0x231B
             | 0x2329..=0x232A
-            | 0x23E9..=0x23F3
-            | 0x23F8..=0x23FA
+            | 0x23E9..=0x23EC
+            | 0x23F0
+            | 0x23F3
             | 0x25FD..=0x25FE
             | 0x2614..=0x2615
             | 0x2648..=0x2653
@@ -133,5 +134,10 @@ mod tests {
         assert_eq!(char_display_width('日'), 2);
         assert_eq!(char_display_width('🚀'), 2);
         assert_eq!(char_display_width('✅'), 2);
+        // Text-presentation media symbols (e.g. Claude Code's U+23FA bullet) are narrow (width 1)
+        assert_eq!(char_display_width('\u{23F8}'), 1);
+        assert_eq!(char_display_width('\u{23F9}'), 1);
+        assert_eq!(char_display_width('\u{23FA}'), 1);
+        assert_eq!(char_display_width('\u{23F0}'), 2);
     }
 }

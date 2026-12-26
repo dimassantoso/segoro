@@ -217,7 +217,8 @@ enum FrameParser {
                 if isUnderline {
                     attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
                 }
-                result.append(NSAttributedString(string: slice, attributes: attrs))
+                let renderedSlice = sanitizeMonochromeGlyphs(slice)
+                result.append(NSAttributedString(string: renderedSlice, attributes: attrs))
                 rowPlain += slice
                 emittedCols += slice.count
             }
@@ -271,6 +272,24 @@ enum FrameParser {
         }
 
         return (result, plain)
+    }
+
+    /// Maps text-presentation media symbols (U+23F9/U+23FA) that iOS may render as Color Emoji
+    /// into 1-to-1 UTF-16 monochrome geometric glyphs supported directly by SF Mono / Menlo.
+    private static func sanitizeMonochromeGlyphs(_ text: String) -> String {
+        guard text.unicodeScalars.contains(where: { $0.value == 0x23FA || $0.value == 0x23F9 }) else {
+            return text
+        }
+        var out = String()
+        out.reserveCapacity(text.count)
+        for ch in text {
+            switch ch {
+            case "\u{23FA}": out.append("\u{25CF}")
+            case "\u{23F9}": out.append("\u{25A0}")
+            default: out.append(ch)
+            }
+        }
+        return out
     }
 }
 

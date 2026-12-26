@@ -76,10 +76,15 @@ struct SftpBrowserSheet: View {
                     }
 
                     if isLoading {
-                        ProgressView()
-                            .frame(maxWidth: .infinity)
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("Loading \(currentPath)...")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundColor(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     } else if entries.isEmpty {
-                        Text("Directory is empty")
+                        Text("This directory is empty. Tap Upload or + Dir to add files.")
                             .font(.system(size: 13))
                             .foregroundColor(.secondary)
                     } else {
@@ -115,6 +120,8 @@ struct SftpBrowserSheet: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(Color.black)
             .navigationTitle("SFTP Files")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

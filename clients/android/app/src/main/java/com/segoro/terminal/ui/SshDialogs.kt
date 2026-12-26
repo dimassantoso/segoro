@@ -3,6 +3,7 @@ package com.segoro.terminal.ui
 import android.app.Activity
 import android.app.AlertDialog
 import android.text.InputType
+import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.CheckBox
 import android.widget.EditText
@@ -80,7 +81,7 @@ object SshDialogs {
             if (h.label == h.subtitle()) "${h.label}$tags" else "${h.label} (${h.subtitle()})$tags"
         }.toTypedArray()
 
-        AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val dialog = AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("SSH Hosts")
             .setItems(labels) { _, which ->
                 val selected = hosts[which]
@@ -120,6 +121,7 @@ object SshDialogs {
                 )
             }
             .show()
+        TerminalTheme.styleDialog(activity, dialog)
     }
 
     private fun showManageHostsDialog(
@@ -135,7 +137,7 @@ object SshDialogs {
         onError: (message: String) -> Unit
     ) {
         val labels = hosts.map { "${it.label} (${it.subtitle()})" }.toTypedArray()
-        AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val manage = AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Manage Saved Hosts")
             .setItems(labels) { _, which ->
                 val h = hosts[which]
@@ -144,58 +146,63 @@ object SshDialogs {
                     if (hostStore.passwords.has(h.toTarget())) add("Forget password")
                     add("Delete host")
                 }
-                AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                    .setTitle(h.label)
-                    .setItems(actions.toTypedArray()) { _, act ->
-                        when (actions[act]) {
-                            "Edit host" -> showConnectDialog(
-                                activity = activity,
-                                hostStore = hostStore,
-                                keyStore = keyStore,
-                                lastTarget = "${h.user}@${h.host}",
-                                lastPort = h.port,
-                                editingHost = h,
-                                onConnect = onConnect,
-                                onOpenKeys = { showKeyManagerDialog(activity, keyStore, hostStore, onCopyPublicKey, onToast) },
-                                onImportConfig = { showImportConfigDialog(activity, hostStore, onToast) },
-                                onError = onError
-                            )
-                            "Forget password" -> {
-                                hostStore.passwords.delete(h.toTarget())
-                                onToast("Forgot the password for ${h.label}")
-                            }
-                            else -> {
-                                hostStore.delete(h.id)
-                                onToast("Removed ${h.label}")
+                    val sub = AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        .setTitle(h.label)
+                        .setItems(actions.toTypedArray()) { _, act ->
+                            when (actions[act]) {
+                                "Edit host" -> showConnectDialog(
+                                    activity = activity,
+                                    hostStore = hostStore,
+                                    keyStore = keyStore,
+                                    lastTarget = "${h.user}@${h.host}",
+                                    lastPort = h.port,
+                                    editingHost = h,
+                                    onConnect = onConnect,
+                                    onOpenKeys = { showKeyManagerDialog(activity, keyStore, hostStore, onCopyPublicKey, onToast) },
+                                    onImportConfig = { showImportConfigDialog(activity, hostStore, onToast) },
+                                    onError = onError
+                                )
+                                "Forget password" -> {
+                                    hostStore.passwords.delete(h.toTarget())
+                                    onToast("Forgot the password for ${h.label}")
+                                }
+                                else -> {
+                                    hostStore.delete(h.id)
+                                    onToast("Removed ${h.label}")
+                                }
                             }
                         }
-                    }
-                    .show()
-            }
-            .setPositiveButton("Import Config") { _, _ ->
-                showImportConfigDialog(activity, hostStore, onToast)
-            }
-            .setNegativeButton("Close", null)
-            .show()
-    }
+                        .show()
+                    TerminalTheme.styleDialog(activity, sub)
+                }
+                .setPositiveButton("Import Config") { _, _ ->
+                    showImportConfigDialog(activity, hostStore, onToast)
+                }
+                .setNegativeButton("Close", null)
+                .show()
+            TerminalTheme.styleDialog(activity, manage)
+        }
 
     fun showImportConfigDialog(
         activity: Activity,
         hostStore: HostStore,
         onToast: (String) -> Unit
     ) {
-        val field = EditText(activity).apply {
-            hint = "Paste ~/.ssh/config contents"
-            minLines = 6
-            maxLines = 12
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        }
+        val field = TerminalTheme.styleInput(
+            activity,
+            EditText(activity).apply {
+                hint = "Paste ~/.ssh/config contents"
+                minLines = 6
+                maxLines = 12
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            }
+        )
         val wrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 10), TerminalTheme.dp(activity, 20), 0)
+            setPadding(TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 12), TerminalTheme.dp(activity, 20), 0)
             addView(field)
         }
-        AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val dialog = AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Import ~/.ssh/config")
             .setView(wrap)
             .setPositiveButton("Import") { _, _ ->
@@ -210,6 +217,7 @@ object SshDialogs {
             }
             .setNegativeButton("Cancel", null)
             .show()
+        TerminalTheme.styleDialog(activity, dialog)
     }
 
     fun showConnectDialog(
@@ -238,32 +246,57 @@ object SshDialogs {
             this.text = text
             textSize = 12f
             setTextColor(TerminalTheme.TEXT_META)
-            setPadding(0, TerminalTheme.dp(activity, 8), 0, TerminalTheme.dp(activity, 2))
+            setPadding(0, TerminalTheme.dp(activity, 10), 0, TerminalTheme.dp(activity, 4))
         }
 
-        val targetField = EditText(activity).apply {
-            hint = "user@host"
-            setText(editingHost?.let { "${it.user}@${it.host}" } ?: lastTarget)
-            isSingleLine = true
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        }
-        val portField = EditText(activity).apply {
-            hint = "22"
-            setText((editingHost?.port ?: lastPort).toString())
-            isSingleLine = true
-            inputType = InputType.TYPE_CLASS_NUMBER
-        }
-        val labelField = EditText(activity).apply {
-            hint = "Optional bookmark name"
-            setText(editingHost?.label ?: "")
-            isSingleLine = true
-            inputType = InputType.TYPE_CLASS_TEXT
-        }
-        val forwardsField = EditText(activity).apply {
-            hint = "e.g. 8080:127.0.0.1:80"
-            setText(editingHost?.localForwards?.joinToString(", ") { it.specString() } ?: "")
-            isSingleLine = true
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        val targetField = TerminalTheme.styleInput(
+            activity,
+            EditText(activity).apply {
+                hint = "user@host"
+                setText(editingHost?.let { "${it.user}@${it.host}" } ?: lastTarget)
+                isSingleLine = true
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            }
+        )
+        val portField = TerminalTheme.styleInput(
+            activity,
+            EditText(activity).apply {
+                hint = "22"
+                setText((editingHost?.port ?: lastPort).toString())
+                isSingleLine = true
+                inputType = InputType.TYPE_CLASS_NUMBER
+            }
+        )
+        val labelField = TerminalTheme.styleInput(
+            activity,
+            EditText(activity).apply {
+                hint = "Optional bookmark name"
+                setText(editingHost?.label ?: "")
+                isSingleLine = true
+                inputType = InputType.TYPE_CLASS_TEXT
+            },
+            monospace = false
+        )
+        val forwardsField = TerminalTheme.styleInput(
+            activity,
+            EditText(activity).apply {
+                hint = "e.g. 8080:127.0.0.1:80"
+                setText(editingHost?.localForwards?.joinToString(", ") { it.specString() } ?: "")
+                isSingleLine = true
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            }
+        )
+        val errorBanner = TextView(activity).apply {
+            visibility = View.GONE
+            setTextColor(TerminalTheme.DANGER_INK)
+            textSize = 12f
+            setPadding(
+                TerminalTheme.dp(activity, 10),
+                TerminalTheme.dp(activity, 8),
+                TerminalTheme.dp(activity, 10),
+                TerminalTheme.dp(activity, 8)
+            )
+            background = TerminalTheme.flatBox(activity, TerminalTheme.DANGER_BG, 6, TerminalTheme.DANGER_LINE)
         }
         val saveCheck = CheckBox(activity).apply {
             text = "Save host"
@@ -303,18 +336,28 @@ object SshDialogs {
         }
 
         val hasSavedPassword = editingHost != null && hostStore.passwords.has(editingHost.toTarget())
-        val passwordField = EditText(activity).apply {
-            hint = if (hasSavedPassword) "Saved. Leave blank to keep it" else "Leave blank to prompt or use key"
-            isSingleLine = true
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-        val keyField = EditText(activity).apply {
-            hint = "Optional one-time PEM / OpenSSH key"
-            minLines = 2
-            maxLines = 4
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        }
+        val passwordField = TerminalTheme.styleInput(
+            activity,
+            EditText(activity).apply {
+                hint = if (hasSavedPassword) "Saved. Leave blank to keep it" else "Leave blank to prompt or use key"
+                isSingleLine = true
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            }
+        )
+        val keyField = TerminalTheme.styleInput(
+            activity,
+            EditText(activity).apply {
+                hint = "Optional one-time PEM / OpenSSH key"
+                minLines = 2
+                maxLines = 4
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            }
+        )
 
+        wrap.addView(errorBanner, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = TerminalTheme.dp(activity, 8) })
         wrap.addView(fieldLabel("Target"))
         wrap.addView(targetField)
         wrap.addView(fieldLabel("Port"))
@@ -339,68 +382,9 @@ object SshDialogs {
         val scroll = ScrollView(activity).apply { addView(wrap) }
 
         val builder = AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(if (editingHost != null) "Edit SSH Host" else "SSH Connect")
+            .setTitle(if (editingHost != null) "Edit SSH host" else "Connect via SSH")
             .setView(scroll)
-            .setPositiveButton(if (editingHost != null) "Save & Connect" else "Connect") { _, _ ->
-                val rawTarget = targetField.text.toString().trim()
-                val atIdx = rawTarget.lastIndexOf('@')
-                val port = portField.text.toString().trim().toIntOrNull() ?: 22
-                if (atIdx <= 0 || atIdx >= rawTarget.length - 1) {
-                    onError("Enter target as user@host")
-                    return@setPositiveButton
-                }
-                val forwards = HostStore.parseLocalForwardsInput(forwardsField.text.toString())
-                    .getOrElse { err ->
-                        onError(err.message ?: "Invalid local forward rule")
-                        return@setPositiveButton
-                    }
-                val user = rawTarget.substring(0, atIdx)
-                val host = rawTarget.substring(atIdx + 1)
-                TerminalSessionManager.validateTarget(user, host, port)
-                    .onSuccess { target ->
-                        val selectedKeyId = keySpinner.selectedItemPosition
-                            .takeIf { it > 0 && it - 1 < storedKeys.size }
-                            ?.let { storedKeys[it - 1].id }
-                        val selectedJumpId = jumpSpinner.selectedItemPosition
-                            .takeIf { it > 0 && it - 1 < otherHosts.size }
-                            ?.let { otherHosts[it - 1].id }
-                        val autoRecon = autoReconnectCheck.isChecked
-                        val bookmarkLabel = labelField.text.toString().trim()
-                        if (saveCheck.isChecked || bookmarkLabel.isNotEmpty() || editingHost != null) {
-                            hostStore.upsert(
-                                label = bookmarkLabel,
-                                user = target.user,
-                                host = target.host,
-                                port = target.port,
-                                keyId = selectedKeyId,
-                                jumpHostId = selectedJumpId,
-                                localForwards = forwards,
-                                autoReconnect = autoRecon,
-                                existingId = editingHost?.id
-                            )
-                        }
-                        if (hasSavedPassword && !savePasswordCheck.isChecked) hostStore.passwords.delete(target)
-                        val pw = passwordField.text.toString().takeIf { it.isNotEmpty() }
-                        val inlineKey = keyField.text.toString().takeIf { it.isNotBlank() }
-                        passwordField.setText("")
-                        keyField.setText("")
-                        onConnect(
-                            SshConnectRequest(
-                                target = target,
-                                password = pw,
-                                keyId = selectedKeyId,
-                                inlineKey = inlineKey,
-                                jumpHostId = selectedJumpId,
-                                localForwards = forwards,
-                                autoReconnect = autoRecon,
-                                savePassword = savePasswordCheck.isChecked
-                            )
-                        )
-                    }
-                    .onFailure { err ->
-                        onError(err.message ?: "Invalid SSH target")
-                    }
-            }
+            .setPositiveButton(if (editingHost != null) "Save & Connect" else "Connect", null)
             .setNegativeButton("Cancel", null)
 
         if (onOpenKeys != null) {
@@ -408,7 +392,75 @@ object SshDialogs {
         } else if (onImportConfig != null) {
             builder.setNeutralButton("Import Config") { _, _ -> onImportConfig() }
         }
-        builder.show()
+        val dialog = builder.create()
+        dialog.show()
+        TerminalTheme.styleDialog(activity, dialog)
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+            fun showInlineError(message: String) {
+                errorBanner.text = message
+                errorBanner.visibility = View.VISIBLE
+                scroll.smoothScrollTo(0, 0)
+            }
+            val rawTarget = targetField.text.toString().trim()
+            val atIdx = rawTarget.lastIndexOf('@')
+            val port = portField.text.toString().trim().toIntOrNull() ?: 22
+            if (atIdx <= 0 || atIdx >= rawTarget.length - 1) {
+                showInlineError("Enter a target in user@host format.")
+                return@setOnClickListener
+            }
+            val forwards = HostStore.parseLocalForwardsInput(forwardsField.text.toString())
+                .getOrElse { err ->
+                    showInlineError(err.message ?: "Invalid local forward rule.")
+                    return@setOnClickListener
+                }
+            val user = rawTarget.substring(0, atIdx)
+            val host = rawTarget.substring(atIdx + 1)
+            TerminalSessionManager.validateTarget(user, host, port)
+                .onSuccess { target ->
+                    val selectedKeyId = keySpinner.selectedItemPosition
+                        .takeIf { it > 0 && it - 1 < storedKeys.size }
+                        ?.let { storedKeys[it - 1].id }
+                    val selectedJumpId = jumpSpinner.selectedItemPosition
+                        .takeIf { it > 0 && it - 1 < otherHosts.size }
+                        ?.let { otherHosts[it - 1].id }
+                    val autoRecon = autoReconnectCheck.isChecked
+                    val bookmarkLabel = labelField.text.toString().trim()
+                    if (saveCheck.isChecked || bookmarkLabel.isNotEmpty() || editingHost != null) {
+                        hostStore.upsert(
+                            label = bookmarkLabel,
+                            user = target.user,
+                            host = target.host,
+                            port = target.port,
+                            keyId = selectedKeyId,
+                            jumpHostId = selectedJumpId,
+                            localForwards = forwards,
+                            autoReconnect = autoRecon,
+                            existingId = editingHost?.id
+                        )
+                    }
+                    if (hasSavedPassword && !savePasswordCheck.isChecked) hostStore.passwords.delete(target)
+                    val pw = passwordField.text.toString().takeIf { it.isNotEmpty() }
+                    val inlineKey = keyField.text.toString().takeIf { it.isNotBlank() }
+                    passwordField.setText("")
+                    keyField.setText("")
+                    dialog.dismiss()
+                    onConnect(
+                        SshConnectRequest(
+                            target = target,
+                            password = pw,
+                            keyId = selectedKeyId,
+                            inlineKey = inlineKey,
+                            jumpHostId = selectedJumpId,
+                            localForwards = forwards,
+                            autoReconnect = autoRecon,
+                            savePassword = savePasswordCheck.isChecked
+                        )
+                    )
+                }
+                .onFailure { err ->
+                    showInlineError(err.message ?: "Invalid SSH target.")
+                }
+        }
     }
 
     fun showKeyManagerDialog(
@@ -450,28 +502,29 @@ object SshDialogs {
                     add(bioLabel)
                     add("Delete key")
                 }
-                AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-                    .setTitle(key.name)
-                    .setItems(actions.toTypedArray()) { _, act ->
-                        val choice = actions[act]
-                        when (choice) {
-                            "Copy public key" -> onCopyPublicKey(key.publicKeyOpenSsh, key.name)
-                            bioLabel -> {
-                                keyStore.setRequireBiometric(key.id, !key.requireBiometric)
-                                onToast(if (!key.requireBiometric) "Biometric lock enabled" else "Biometric lock disabled")
-                            }
-                            else -> {
-                                keyStore.deleteKey(key.id)
-                                hostStore.clearKeyReferences(key.id)
-                                onToast("Deleted key ${key.name}")
+                    val sub = AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        .setTitle(key.name)
+                        .setItems(actions.toTypedArray()) { _, act ->
+                            val choice = actions[act]
+                            when (choice) {
+                                "Copy public key" -> onCopyPublicKey(key.publicKeyOpenSsh, key.name)
+                                bioLabel -> {
+                                    keyStore.setRequireBiometric(key.id, !key.requireBiometric)
+                                    onToast(if (!key.requireBiometric) "Biometric lock enabled" else "Biometric lock disabled")
+                                }
+                                else -> {
+                                    keyStore.deleteKey(key.id)
+                                    hostStore.clearKeyReferences(key.id)
+                                    onToast("Deleted key ${key.name}")
+                                }
                             }
                         }
-                    }
-                    .show()
+                        .show()
+                    TerminalTheme.styleDialog(activity, sub)
+                }
             }
+            TerminalTheme.styleDialog(activity, builder.show())
         }
-        builder.show()
-    }
 
     fun showSnippetsDialog(
         activity: Activity,
@@ -480,23 +533,27 @@ object SshDialogs {
         onToast: (String) -> Unit
     ) {
         val snippets = snippetStore.list()
-        val labels = snippets.map { "${it.label}: ${it.command}" }.toTypedArray()
-
-        AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val builder = AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Snippets")
-            .setItems(labels) { _, which ->
-                onRunSnippet(snippets[which])
-            }
             .setPositiveButton("Add") { _, _ ->
                 showEditSnippetDialog(activity, snippetStore, null, onToast)
             }
-            .setNeutralButton("Manage") { _, _ ->
+            .setNegativeButton("Close", null)
+
+        if (snippets.isEmpty()) {
+            builder.setMessage("No snippets saved yet. Tap Add to save a reusable command.")
+        } else {
+            val labels = snippets.map { "${it.label}: ${it.command}" }.toTypedArray()
+            builder.setItems(labels) { _, which ->
+                onRunSnippet(snippets[which])
+            }
+            builder.setNeutralButton("Manage") { _, _ ->
                 val items = snippets.map { it.label }.toTypedArray()
-                AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                val manageDialog = AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                     .setTitle("Manage Snippets")
                     .setItems(items) { _, idx ->
                         val s = snippets[idx]
-                        AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        val actDialog = AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                             .setTitle(s.label)
                             .setItems(arrayOf("Edit", "Delete")) { _, act ->
                                 if (act == 0) {
@@ -507,12 +564,14 @@ object SshDialogs {
                                 }
                             }
                             .show()
+                        TerminalTheme.styleDialog(activity, actDialog)
                     }
                     .setNegativeButton("Close", null)
                     .show()
+                TerminalTheme.styleDialog(activity, manageDialog)
             }
-            .setNegativeButton("Close", null)
-            .show()
+        }
+        TerminalTheme.styleDialog(activity, builder.show())
     }
 
     private fun showEditSnippetDialog(
@@ -525,28 +584,41 @@ object SshDialogs {
             orientation = LinearLayout.VERTICAL
             setPadding(TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 10), TerminalTheme.dp(activity, 20), 0)
         }
-        val labelField = EditText(activity).apply {
-            hint = "Label"
-            setText(editing?.label ?: "")
-            isSingleLine = true
-        }
-        val cmdField = EditText(activity).apply {
-            hint = "Command"
-            setText(editing?.command ?: "")
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        }
+        val labelField = TerminalTheme.styleInput(
+            activity,
+            EditText(activity).apply {
+                hint = "Label"
+                setText(editing?.label ?: "")
+                isSingleLine = true
+            },
+            monospace = false
+        )
+        val cmdField = TerminalTheme.styleInput(
+            activity,
+            EditText(activity).apply {
+                hint = "Command"
+                setText(editing?.command ?: "")
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            }
+        )
         val enterCheck = CheckBox(activity).apply {
             text = "Send Enter after command"
             isChecked = editing?.sendEnter ?: true
             setTextColor(TerminalTheme.TEXT_SECONDARY)
             textSize = 12f
         }
-        wrap.addView(labelField)
-        wrap.addView(cmdField)
+        wrap.addView(labelField, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = TerminalTheme.dp(activity, 8) })
+        wrap.addView(cmdField, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = TerminalTheme.dp(activity, 8) })
         wrap.addView(enterCheck)
 
-        AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle(if (editing == null) "New Snippet" else "Edit Snippet")
+        val dialog = AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(if (editing == null) "New snippet" else "Edit snippet")
             .setView(wrap)
             .setPositiveButton("Save") { _, _ ->
                 snippetStore.upsert(
@@ -562,6 +634,7 @@ object SshDialogs {
             }
             .setNegativeButton("Cancel", null)
             .show()
+        TerminalTheme.styleDialog(activity, dialog)
     }
 
     private fun showGenerateKeyDialog(
@@ -570,11 +643,14 @@ object SshDialogs {
         onCopyPublicKey: (publicKey: String, keyName: String) -> Unit,
         onToast: (message: String) -> Unit
     ) {
-        val nameField = EditText(activity).apply {
-            hint = "segoro-phone"
-            setText("segoro-ed25519")
-            isSingleLine = true
-        }
+        val nameField = TerminalTheme.styleInput(
+            activity,
+            EditText(activity).apply {
+                hint = "segoro-phone"
+                setText("segoro-ed25519")
+                isSingleLine = true
+            }
+        )
         val bioCheck = CheckBox(activity).apply {
             text = "Require biometric / device unlock"
             isChecked = false
@@ -583,12 +659,15 @@ object SshDialogs {
         }
         val wrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 10), TerminalTheme.dp(activity, 20), 0)
-            addView(nameField)
+            setPadding(TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 12), TerminalTheme.dp(activity, 20), 0)
+            addView(nameField, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = TerminalTheme.dp(activity, 8) })
             addView(bioCheck)
         }
-        AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Generate Ed25519 Key")
+        val dialog = AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Generate Ed25519 key")
             .setView(wrap)
             .setPositiveButton("Generate") { _, _ ->
                 val name = nameField.text.toString().trim()
@@ -602,6 +681,7 @@ object SshDialogs {
             }
             .setNegativeButton("Cancel", null)
             .show()
+        TerminalTheme.styleDialog(activity, dialog)
     }
 
     private fun showImportKeyDialog(
@@ -611,30 +691,42 @@ object SshDialogs {
     ) {
         val wrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 10), TerminalTheme.dp(activity, 20), 0)
+            setPadding(TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 12), TerminalTheme.dp(activity, 20), 0)
         }
-        val nameField = EditText(activity).apply {
-            hint = "Key name"
-            isSingleLine = true
-        }
-        val pemField = EditText(activity).apply {
-            hint = "Paste PEM or OpenSSH private key"
-            minLines = 4
-            maxLines = 8
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        }
+        val nameField = TerminalTheme.styleInput(
+            activity,
+            EditText(activity).apply {
+                hint = "Key name"
+                isSingleLine = true
+            }
+        )
+        val pemField = TerminalTheme.styleInput(
+            activity,
+            EditText(activity).apply {
+                hint = "Paste PEM or OpenSSH private key"
+                minLines = 4
+                maxLines = 8
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            }
+        )
         val bioCheck = CheckBox(activity).apply {
             text = "Require biometric / device unlock"
             isChecked = false
             setTextColor(TerminalTheme.TEXT_SECONDARY)
             textSize = 12f
         }
-        wrap.addView(nameField)
-        wrap.addView(pemField)
+        wrap.addView(nameField, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = TerminalTheme.dp(activity, 8) })
+        wrap.addView(pemField, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = TerminalTheme.dp(activity, 8) })
         wrap.addView(bioCheck)
 
-        AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Import SSH Private Key")
+        val dialog = AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Import SSH private key")
             .setView(wrap)
             .setPositiveButton("Import") { _, _ ->
                 val name = nameField.text.toString().trim()
@@ -652,6 +744,7 @@ object SshDialogs {
                 pemField.setText("")
             }
             .show()
+        TerminalTheme.styleDialog(activity, dialog)
     }
 
     fun confirmHostKeyBlocking(
@@ -666,7 +759,7 @@ object SshDialogs {
                 latch.countDown()
                 return@runOnUiThread
             }
-            AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            val dialog = AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle("Verify SSH Host Key")
                 .setMessage(message)
                 .setCancelable(false)
@@ -679,6 +772,7 @@ object SshDialogs {
                     latch.countDown()
                 }
                 .show()
+            TerminalTheme.styleDialog(activity, dialog)
         }
         runCatching { latch.await() }
         return result.get()
@@ -713,19 +807,22 @@ object SshDialogs {
                 latch.countDown()
                 return@runOnUiThread
             }
-            val field = EditText(activity).apply {
-                isSingleLine = true
-                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                hint = "Password"
-            }
+            val field = TerminalTheme.styleInput(
+                activity,
+                EditText(activity).apply {
+                    isSingleLine = true
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                    hint = "Password"
+                }
+            )
             val saveCheck = saveChecked?.let { savePasswordCheck(activity, it) }
             val wrap = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 8), TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 4))
+                setPadding(TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 10), TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 4))
                 addView(field)
                 if (saveCheck != null) addView(saveCheck)
             }
-            AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            val dialog = AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(title)
                 .setMessage(prompt)
                 .setView(wrap)
@@ -739,6 +836,7 @@ object SshDialogs {
                     latch.countDown()
                 }
                 .show()
+            TerminalTheme.styleDialog(activity, dialog)
         }
         runCatching { latch.await() }
         return answer.get()

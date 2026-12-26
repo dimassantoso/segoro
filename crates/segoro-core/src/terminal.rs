@@ -147,7 +147,7 @@ pub struct TerminalEmulator {
     wrap_pending: bool,
     state: ParseState,
     csi_buf: String,
-    osc_buf: String,
+    osc_buf: Vec<u8>,
     osc_overflow: bool,
     utf8_buf: Vec<u8>,
 }
@@ -184,7 +184,7 @@ impl TerminalEmulator {
             wrap_pending: false,
             state: ParseState::Normal,
             csi_buf: String::new(),
-            osc_buf: String::new(),
+            osc_buf: Vec::new(),
             osc_overflow: false,
             utf8_buf: Vec::with_capacity(4),
         }
@@ -510,19 +510,20 @@ impl TerminalEmulator {
                     let osc = std::mem::take(&mut self.osc_buf);
                     let overflowed = std::mem::replace(&mut self.osc_overflow, false);
                     if !overflowed {
-                        self.handle_osc(&osc);
+                        let decoded = String::from_utf8_lossy(&osc);
+                        self.handle_osc(&decoded);
                     }
                     self.state = ParseState::Normal;
                 } else if b == 0x1B {
                     self.state = ParseState::OscEsc;
                 } else if !self.osc_overflow {
-                    let max_len = if self.osc_buf.starts_with("52;") {
+                    let max_len = if self.osc_buf.starts_with(b"52;") {
                         MAX_OSC52_BUF_BYTES
                     } else {
                         512
                     };
                     if self.osc_buf.len() < max_len {
-                        self.osc_buf.push(b as char);
+                        self.osc_buf.push(b);
                     } else {
                         self.osc_overflow = true;
                         self.osc_buf.clear();
@@ -534,7 +535,8 @@ impl TerminalEmulator {
                     let osc = std::mem::take(&mut self.osc_buf);
                     let overflowed = std::mem::replace(&mut self.osc_overflow, false);
                     if !overflowed {
-                        self.handle_osc(&osc);
+                        let decoded = String::from_utf8_lossy(&osc);
+                        self.handle_osc(&decoded);
                     }
                 } else {
                     self.osc_overflow = false;
@@ -1147,6 +1149,27 @@ mod tests {
         assert!(emu.app_cursor_keys);
         assert_eq!(emu.title, "tmux:prod");
         assert_eq!(emu.bell_count, 1);
+    }
+
+    #[test]
+    fn utf8_osc_window_titles_decode_without_mojibake() {
+        let mut emu = TerminalEmulator::new(40, 10);
+        // UTF-8 Braille spinner (U+2833 = E2 A0 B3) + ASCII title via BEL and ST terminators
+        emu.feed(b"\x1b]0;\xe2\xa0\xb3 core-platform\x07");
+        assert_eq!(emu.title, "\u{2833} core-platform");
+        emu.feed(b"\x1b]2;\xe2\x9c\xb3 Delegating work\x1b\\");
+        assert_eq!(emu.title, "\u{2733} Delegating work");
+    }
+
+    #[test]
+    fn record_bullet_occupies_one_column() {
+        let mut emu = TerminalEmulator::new(40, 4);
+        emu.feed("\u{23FA} Running".as_bytes());
+        assert_eq!(emu.grid[0][0].ch, '\u{23FA}');
+        assert_eq!(emu.grid[0][1].ch, ' ');
+        assert!(!emu.grid[0][1].wide_continuation);
+        assert_eq!(emu.grid[0][2].ch, 'R');
+        assert_eq!(emu.cursor_col, 9);
     }
 }
 

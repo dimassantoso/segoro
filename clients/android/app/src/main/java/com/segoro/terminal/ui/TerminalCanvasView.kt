@@ -76,10 +76,7 @@ class TerminalCanvasView(
         color = TerminalTheme.ACCENT
     }
     private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = TerminalTheme.ACCENT }
-    private val badgeTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.MONOSPACE
-        color = TerminalTheme.TEXT_SECONDARY
-    }
+    private val symbolPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
 
     private var fontSizeSp = 13f
     private var charWidth = 1f
@@ -141,10 +138,6 @@ class TerminalCanvasView(
         override fun onSingleTapUp(e: MotionEvent): Boolean {
             if (selection() != null) {
                 clearSelection()
-                return true
-            }
-            if (scrollBack > 0 && e.y < padV + lineHeight * 2 && e.x > width * 0.65f) {
-                resetScroll()
                 return true
             }
             linkAt(e.x, e.y)?.let {
@@ -234,7 +227,6 @@ class TerminalCanvasView(
         fontSizeSp = sp
         val px = sp * resources.displayMetrics.scaledDensity
         textPaint.textSize = px
-        badgeTextPaint.textSize = 11f * resources.displayMetrics.scaledDensity
         val fm = textPaint.fontMetrics
         charWidth = max(1f, textPaint.measureText("M"))
         lineHeight = max(1f, (fm.descent - fm.ascent) * 1.15f)
@@ -647,7 +639,8 @@ class TerminalCanvasView(
                 var col = 0
                 for (run in runs) {
                     val x = padH + col * charWidth
-                    val runWidth = run.text.length * charWidth
+                    val runCols = displayWidth(run.text)
+                    val runWidth = runCols * charWidth
                     if (run.bg != canvasBg) {
                         bgPaint.color = run.bg
                         canvas.drawRect(x, y, x + runWidth, y + lineHeight, bgPaint)
@@ -661,9 +654,9 @@ class TerminalCanvasView(
                     textPaint.color = if (dim) dimColor(run.fg) else run.fg
 
                     if (underline || run.text.any { it != ' ' }) {
-                        canvas.drawText(run.text, x, y + baselineOffset, textPaint)
+                        drawRunText(canvas, run.text, col, y)
                     }
-                    col += run.text.length
+                    col += runCols
                 }
             }
 
@@ -697,12 +690,16 @@ class TerminalCanvasView(
             if (f.cursorVisible && r == f.cursorRow && f.cursorCol in 0 until f.cols) {
                 val cx = padH + f.cursorCol * charWidth
                 canvas.drawRect(cx, y, cx + charWidth, y + lineHeight, cursorPaint)
-                val charUnder = charAt(runs, f.cursorCol)
-                if (charUnder != ' ') {
+                val cpUnder = codePointAt(runs, f.cursorCol)
+                if (cpUnder != ' '.code) {
                     textPaint.isFakeBoldText = false
                     textPaint.isUnderlineText = false
                     textPaint.color = canvasBg
-                    canvas.drawText(charUnder.toString(), cx, y + baselineOffset, textPaint)
+                    if (isVectorSymbol(cpUnder)) {
+                        drawVectorSymbol(canvas, cpUnder, cx, y)
+                    } else {
+                        canvas.drawText(String(Character.toChars(cpUnder)), cx, y + baselineOffset, textPaint)
+                    }
                 }
             }
             y += lineHeight
@@ -723,29 +720,205 @@ class TerminalCanvasView(
                 canvas.drawCircle(hx, hy, handleRadius, handlePaint)
             }
         }
+    }
 
-        if (scrollBack > 0) {
-            val label = "History -$scrollBack  (tap for live)"
-            val tw = badgeTextPaint.measureText(label)
-            val dp = resources.displayMetrics.density
-            val left = width - padH - tw - 16 * dp
-            val top = padV.toFloat()
-            bgPaint.color = TerminalTheme.BG_KEY
-            canvas.drawRoundRect(left, top, width - padH.toFloat(), top + 24 * dp, 4 * dp, 4 * dp, bgPaint)
-            canvas.drawText(label, left + 8 * dp, top + 16 * dp, badgeTextPaint)
+    /**
+     * Draws a styled text run while aligning wide characters to 2 terminal columns and rendering
+     * text-presentation media symbols (U+23F8..U+23FA, e.g. Claude Code's U+23FA bullet) as crisp
+     * monochrome vectors so OEM color-emoji fonts never replace them with oversized colored icons.
+     */
+    private fun drawRunText(canvas: Canvas, text: String, startCol: Int, y: Float) {
+        val len = text.length
+        var col = startCol
+        var i = 0
+        var segStart = 0
+        var segCol = startCol
+
+        while (i < len) {
+            val cp = text.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            val w = charDisplayWidth(cp)
+            if (isVectorSymbol(cp) || w != 1) {
+                if (i > segStart) {
+                    canvas.drawText(text, segStart, i, padH + segCol * charWidth, y + baselineOffset, textPaint)
+                }
+                val cellX = padH + col * charWidth
+                if (isVectorSymbol(cp)) {
+                    drawVectorSymbol(canvas, cp, cellX, y)
+                } else if (w > 0) {
+                    canvas.drawText(text, i, i + charCount, cellX, y + baselineOffset, textPaint)
+                }
+                col += w
+                i += charCount
+                segStart = i
+                segCol = col
+            } else {
+                col += 1
+                i += charCount
+            }
+        }
+        if (segStart < len) {
+            canvas.drawText(text, segStart, len, padH + segCol * charWidth, y + baselineOffset, textPaint)
         }
     }
 
-    private fun charAt(runs: List<RenderRun>?, targetCol: Int): Char {
-        if (runs == null) return ' '
-        var offset = 0
-        for (run in runs) {
-            if (targetCol < offset + run.text.length) {
-                return run.text[targetCol - offset]
+    private fun isVectorSymbol(cp: Int): Boolean = cp in 0x23F8..0x23FA
+
+    private fun drawVectorSymbol(canvas: Canvas, cp: Int, cellX: Float, rowY: Float) {
+        symbolPaint.color = textPaint.color
+        val cx = cellX + charWidth * 0.5f
+        val cy = rowY + lineHeight * 0.48f
+        when (cp) {
+            0x23FA -> { // Black Circle for Record (Claude Code bullet)
+                val r = minOf(charWidth * 0.34f, lineHeight * 0.21f)
+                canvas.drawCircle(cx, cy, r, symbolPaint)
             }
-            offset += run.text.length
+            0x23F9 -> { // Black Square for Stop
+                val half = minOf(charWidth * 0.30f, lineHeight * 0.19f)
+                canvas.drawRect(cx - half, cy - half, cx + half, cy + half, symbolPaint)
+            }
+            0x23F8 -> { // Double Vertical Bar (Pause)
+                val halfH = minOf(charWidth * 0.34f, lineHeight * 0.22f)
+                val barW = max(1.5f, charWidth * 0.14f)
+                val gap = max(1.5f, charWidth * 0.12f)
+                canvas.drawRect(cx - gap * 0.5f - barW, cy - halfH, cx - gap * 0.5f, cy + halfH, symbolPaint)
+                canvas.drawRect(cx + gap * 0.5f, cy - halfH, cx + gap * 0.5f + barW, cy + halfH, symbolPaint)
+            }
         }
-        return ' '
+    }
+
+    private fun displayWidth(text: String): Int {
+        var cols = 0
+        var i = 0
+        val len = text.length
+        while (i < len) {
+            val cp = text.codePointAt(i)
+            cols += charDisplayWidth(cp)
+            i += Character.charCount(cp)
+        }
+        return cols
+    }
+
+    private fun codePointAt(runs: List<RenderRun>?, targetCol: Int): Int {
+        if (runs == null) return ' '.code
+        var col = 0
+        for (run in runs) {
+            var i = 0
+            val len = run.text.length
+            while (i < len) {
+                val cp = run.text.codePointAt(i)
+                val w = charDisplayWidth(cp)
+                if (targetCol in col until (col + max(1, w))) {
+                    return cp
+                }
+                col += w
+                i += Character.charCount(cp)
+            }
+        }
+        return ' '.code
+    }
+
+    /** Matches `crates/segoro-core/src/unicode_width.rs` display column width rules. */
+    private fun charDisplayWidth(cp: Int): Int {
+        if (cp in 0x20..0x7E) return 1
+        if (cp < 0x20 || cp in 0x7F..0x9F) return 0
+        if (isZeroWidth(cp)) return 0
+        if (isWide(cp)) return 2
+        return 1
+    }
+
+    private fun isZeroWidth(cp: Int): Boolean = when (cp) {
+        0x00AD,
+        in 0x0300..0x036F,
+        in 0x0483..0x0489,
+        in 0x0591..0x05BD,
+        0x05BF,
+        in 0x05C1..0x05C2,
+        in 0x05C4..0x05C5,
+        0x05C7,
+        in 0x0610..0x061A,
+        in 0x064B..0x065F,
+        0x0670,
+        in 0x06D6..0x06DC,
+        in 0x06DF..0x06E4,
+        in 0x06E7..0x06E8,
+        in 0x06EA..0x06ED,
+        0x0711,
+        in 0x0730..0x074A,
+        0x0E31,
+        in 0x0E34..0x0E3A,
+        in 0x0E47..0x0E4E,
+        in 0x1160..0x11FF,
+        in 0x1AB0..0x1AFF,
+        in 0x1DC0..0x1DFF,
+        in 0x200B..0x200F,
+        in 0x202A..0x202E,
+        in 0x2060..0x206F,
+        in 0x20D0..0x20FF,
+        in 0xFE00..0xFE0F,
+        in 0xFE20..0xFE2F,
+        0xFEFF,
+        in 0xE0100..0xE01EF -> true
+        else -> false
+    }
+
+    private fun isWide(cp: Int): Boolean = when (cp) {
+        in 0x1100..0x115F,
+        in 0x231A..0x231B,
+        in 0x2329..0x232A,
+        in 0x23E9..0x23EC,
+        0x23F0,
+        0x23F3,
+        in 0x25FD..0x25FE,
+        in 0x2614..0x2615,
+        in 0x2648..0x2653,
+        0x267F,
+        0x2693,
+        0x26A1,
+        in 0x26AA..0x26AB,
+        in 0x26BD..0x26BE,
+        in 0x26C4..0x26C5,
+        0x26CE,
+        0x26D4,
+        0x26EA,
+        in 0x26F2..0x26F3,
+        0x26F5,
+        0x26FA,
+        0x26FD,
+        0x2705,
+        in 0x270A..0x270B,
+        0x2728,
+        0x274C,
+        0x274E,
+        in 0x2753..0x2755,
+        0x2757,
+        in 0x2795..0x2797,
+        0x27B0,
+        0x27BF,
+        in 0x2B1B..0x2B1C,
+        0x2B50,
+        0x2B55,
+        in 0x2E80..0x303E,
+        in 0x3040..0x33FF,
+        in 0x3400..0x4DBF,
+        in 0x4E00..0x9FFF,
+        in 0xA000..0xA4CF,
+        in 0xA960..0xA97F,
+        in 0xAC00..0xD7A3,
+        in 0xF900..0xFAFF,
+        in 0xFE10..0xFE19,
+        in 0xFE30..0xFE6F,
+        in 0xFF01..0xFF60,
+        in 0xFFE0..0xFFE6,
+        in 0x1F000..0x1F02F,
+        in 0x1F0A0..0x1F0FF,
+        0x1F18E,
+        in 0x1F191..0x1F19A,
+        in 0x1F200..0x1F2FF,
+        in 0x1F300..0x1FAFF,
+        in 0x20000..0x2FFFD,
+        in 0x30000..0x3FFFD -> true
+        else -> false
     }
 
     private fun dimColor(color: Int): Int {

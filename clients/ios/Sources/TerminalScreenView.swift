@@ -13,6 +13,8 @@ struct TerminalScreenView: View {
     @AppStorage("segoro_welcome_seen") private var welcomeSeen: Bool = false
     @State private var openSshOnStart: Bool = false
     @State private var connectAfterWelcome: Bool = false
+    @State private var showColdLaunch: Bool = false
+    @State private var showWelcomeManual: Bool = false
 
     @StateObject private var hostStore = HostStore()
     @StateObject private var keyManager = KeychainKeyManager()
@@ -26,7 +28,7 @@ struct TerminalScreenView: View {
     @State private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
 
     var body: some View {
-        Group {
+        ZStack {
             if let tab = tabs.first(where: { $0.id == activeID }) {
                 TerminalTabView(
                     tab: tab,
@@ -45,13 +47,35 @@ struct TerminalScreenView: View {
                     onSelectTab: { activeID = $0 },
                     onCloseTab: closeTab,
                     onDuplicateTab: duplicateTab,
-                    onApplyProfile: applyProfile
+                    onApplyProfile: applyProfile,
+                    onShowWelcome: { showWelcomeManual = true }
                 )
             } else {
                 Color.black.ignoresSafeArea()
             }
+
+            if showColdLaunch {
+                Color.black
+                    .ignoresSafeArea()
+                    .overlay(
+                        Image("Logo")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 200)
+                            .accessibilityLabel("Segoro")
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        showColdLaunch = false
+                    }
+            }
         }
-        .fullScreenCover(isPresented: Binding(get: { !welcomeSeen }, set: { welcomeSeen = !$0 }), onDismiss: {
+        .fullScreenCover(isPresented: Binding(get: { !welcomeSeen || showWelcomeManual }, set: { presented in
+            if !presented {
+                welcomeSeen = true
+                showWelcomeManual = false
+            }
+        }), onDismiss: {
             if connectAfterWelcome {
                 connectAfterWelcome = false
                 openSshOnStart = true
@@ -61,18 +85,29 @@ struct TerminalScreenView: View {
                 onConnect: {
                     connectAfterWelcome = true
                     welcomeSeen = true
+                    showWelcomeManual = false
                 },
-                onOpenTerminal: { welcomeSeen = true }
+                onOpenTerminal: {
+                    welcomeSeen = true
+                    showWelcomeManual = false
+                }
             )
             .preferredColorScheme(.dark)
         }
         .onAppear {
             profileNames = SegoroCoreBridge.profileNames()
             if profileIndex >= profileNames.count { profileIndex = 0 }
-            if tabs.isEmpty {
+            let isColdStart = tabs.isEmpty
+            if isColdStart {
                 let first = TerminalTab(profileIndex: profileIndex)
                 tabs = [first]
                 activeID = first.id
+                if welcomeSeen {
+                    showColdLaunch = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+                        showColdLaunch = false
+                    }
+                }
             }
             networkMonitor.onNetworkRestored = {
                 autoReconnectEligibleTabs()
@@ -220,6 +255,7 @@ struct TerminalTabView: View {
     let onCloseTab: (UUID) -> Void
     let onDuplicateTab: (TerminalTab) -> Void
     let onApplyProfile: (Int) -> Void
+    let onShowWelcome: () -> Void
 
     @State private var ctrlArmed: Bool = false
     @State private var altArmed: Bool = false
@@ -243,6 +279,9 @@ struct TerminalTabView: View {
     private let bgGround = Color.black
     private let bgChrome = Color(red: 17/255, green: 17/255, blue: 17/255)
     private let bgKey = Color(red: 28/255, green: 28/255, blue: 28/255)
+    private let bgKeyPressed = Color(red: 42/255, green: 42/255, blue: 42/255)
+    private let accentSubtleBg = Color(red: 19/255, green: 34/255, blue: 54/255)
+    private let accentSubtlePressed = Color(red: 27/255, green: 49/255, blue: 77/255)
     private let lineHair = Color(red: 34/255, green: 34/255, blue: 34/255)
     private let lineControl = Color(red: 51/255, green: 51/255, blue: 51/255)
     private let textInk = Color(red: 242/255, green: 242/255, blue: 242/255)
@@ -253,6 +292,8 @@ struct TerminalTabView: View {
     private let statusIdle = Color(red: 110/255, green: 110/255, blue: 110/255)
     private let dangerInk = Color(red: 229/255, green: 86/255, blue: 111/255)
     private let dangerBg = Color(red: 36/255, green: 18/255, blue: 22/255)
+    private let dangerPressed = Color(red: 51/255, green: 24/255, blue: 32/255)
+    private let dangerLine = Color(red: 90/255, green: 36/255, blue: 48/255)
     private let warnInk = Color(red: 224/255, green: 176/255, blue: 80/255)
 
     var body: some View {
@@ -262,10 +303,16 @@ struct TerminalTabView: View {
 
             if tabs.count > 1 {
                 tabStrip
+                Rectangle().fill(lineHair).frame(height: 1)
             }
 
             if showFindBar {
                 findBar
+                Rectangle().fill(lineHair).frame(height: 1)
+            }
+
+            if tab.scrollBack > 0 {
+                scrollbackBar
                 Rectangle().fill(lineHair).frame(height: 1)
             }
 
@@ -337,19 +384,6 @@ struct TerminalTabView: View {
                         }
                 }
 
-                if tab.scrollBack > 0 {
-                    Button("History -\(tab.scrollBack) (live)") {
-                        tab.resetScroll()
-                    }
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundColor(textSecondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(bgKey)
-                    .cornerRadius(4)
-                    .padding(10)
-                }
-
                 if let toast = tab.toastMessage {
                     Text(toast)
                         .font(.system(size: 11, design: .monospaced))
@@ -357,8 +391,8 @@ struct TerminalTabView: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
                         .background(bgKey)
-                        .overlay(RoundedRectangle(cornerRadius: 4).stroke(lineControl, lineWidth: 1))
-                        .cornerRadius(4)
+                        .overlay(RoundedRectangle(cornerRadius: 5).stroke(lineControl, lineWidth: 1))
+                        .cornerRadius(5)
                         .padding(10)
                 }
             }
@@ -523,6 +557,26 @@ struct TerminalTabView: View {
         return "segoro ~"
     }
 
+    private var scrollbackBar: some View {
+        HStack(spacing: 8) {
+            Text("Scrollback -\(tab.scrollBack) \(tab.scrollBack == 1 ? "line" : "lines")")
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundColor(textSecondary)
+            Spacer()
+            Button("Jump to live") {
+                tab.resetScroll()
+            }
+            .font(.system(size: 12))
+            .foregroundColor(accent)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 34)
+            .buttonStyle(FlatControlStyle(fill: accentSubtleBg, pressedFill: accentSubtlePressed, stroke: accent))
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4)
+        .background(bgChrome)
+    }
+
     private var topBar: some View {
         HStack(spacing: 6) {
             Circle()
@@ -530,10 +584,11 @@ struct TerminalTabView: View {
                 .frame(width: 7, height: 7)
 
             Text(displayTitle)
-                .font(.system(size: 13, design: .monospaced))
+                .font(.system(size: 13.5, design: .monospaced))
                 .foregroundColor(textInk)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .frame(minHeight: 36, alignment: .leading)
                 .contextMenu { tabMenu(for: tab) }
 
             Spacer(minLength: 4)
@@ -553,33 +608,26 @@ struct TerminalTabView: View {
                 }
                 .font(.system(size: 12))
                 .foregroundColor(accent)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(bgKey)
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(accent, lineWidth: 1))
-                .cornerRadius(4)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 36)
+                .buttonStyle(FlatControlStyle(fill: accentSubtleBg, pressedFill: accentSubtlePressed, stroke: accent))
             }
 
             Button("+", action: onNewTab)
                 .accessibilityLabel("New tab")
-                .font(.system(size: 12, design: .monospaced))
+                .font(.system(size: 13, design: .monospaced))
                 .foregroundColor(textInk)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 5)
-                .background(bgKey)
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(lineControl, lineWidth: 1))
-                .cornerRadius(4)
+                .frame(minWidth: 36, minHeight: 36)
+                .buttonStyle(FlatControlStyle(fill: bgKey, pressedFill: bgKeyPressed, stroke: lineControl))
 
             Button("Paste") {
                 pasteClipboard()
             }
             .font(.system(size: 12))
             .foregroundColor(textSecondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(bgKey)
-            .overlay(RoundedRectangle(cornerRadius: 4).stroke(lineControl, lineWidth: 1))
-            .cornerRadius(4)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 36)
+            .buttonStyle(FlatControlStyle(fill: bgKey, pressedFill: bgKeyPressed, stroke: lineControl))
 
             Button(tab.isSshConnected ? "Disconnect" : "SSH") {
                 if tab.isSshConnected {
@@ -590,11 +638,14 @@ struct TerminalTabView: View {
             }
             .font(.system(size: 12))
             .foregroundColor(tab.isSshConnected ? dangerInk : textInk)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(bgKey)
-            .overlay(RoundedRectangle(cornerRadius: 4).stroke(lineControl, lineWidth: 1))
-            .cornerRadius(4)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 36)
+            .buttonStyle(FlatControlStyle(
+                fill: tab.isSshConnected ? dangerBg : bgKey,
+                pressedFill: tab.isSshConnected ? dangerPressed : bgKeyPressed,
+                stroke: tab.isSshConnected ? dangerLine : lineControl
+            ))
+            .padding(.leading, 2)
 
             Menu {
                 Group {
@@ -618,19 +669,21 @@ struct TerminalTabView: View {
                 Button("Larger text") { fontSize = min(18, fontSize + 1.5) }
                 Button("Smaller text") { fontSize = max(10, fontSize - 1.5) }
                 Button("Clear screen") { clearScreen() }
+                Button("Welcome guide") { onShowWelcome() }
             } label: {
-                Text("...")
-                    .font(.system(size: 12, design: .monospaced))
+                Text("···")
+                    .accessibilityLabel("Terminal menu")
+                    .font(.system(size: 13, design: .monospaced))
                     .foregroundColor(textSecondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
+                    .frame(minWidth: 36, minHeight: 36)
                     .background(bgKey)
-                    .overlay(RoundedRectangle(cornerRadius: 4).stroke(lineControl, lineWidth: 1))
-                    .cornerRadius(4)
+                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(lineControl, lineWidth: 1))
+                    .cornerRadius(5)
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .padding(.vertical, 4)
+        .frame(minHeight: 44)
         .background(bgChrome)
     }
 
@@ -639,38 +692,36 @@ struct TerminalTabView: View {
     private var findBar: some View {
         HStack(spacing: 6) {
             TextField("Find in scrollback", text: $findQuery)
-                .font(.system(size: 12, design: .monospaced))
+                .font(.system(size: 12.5, design: .monospaced))
                 .foregroundColor(textInk)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled(true)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 38)
                 .background(bgKey)
-                .overlay(RoundedRectangle(cornerRadius: 4).stroke(lineControl, lineWidth: 1))
-                .cornerRadius(4)
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(lineControl, lineWidth: 1))
+                .cornerRadius(5)
                 .onChange(of: findQuery) { _, val in
                     tab.runSearch(query: val)
                 }
 
             Text(tab.searchHits.isEmpty ? "0/0" : "\(tab.activeSearchIndex + 1)/\(tab.searchHits.count)")
-                .font(.system(size: 11, design: .monospaced))
+                .font(.system(size: 11.5, design: .monospaced))
                 .foregroundColor(textMeta)
 
             Button("Prev") { tab.stepSearch(delta: 1) }
                 .font(.system(size: 12, design: .monospaced))
                 .foregroundColor(textInk)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 5)
-                .background(bgKey)
-                .cornerRadius(4)
+                .padding(.horizontal, 9)
+                .frame(minHeight: 38)
+                .buttonStyle(FlatControlStyle(fill: bgKey, pressedFill: bgKeyPressed, stroke: lineControl))
 
             Button("Next") { tab.stepSearch(delta: -1) }
                 .font(.system(size: 12, design: .monospaced))
                 .foregroundColor(textInk)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 5)
-                .background(bgKey)
-                .cornerRadius(4)
+                .padding(.horizontal, 9)
+                .frame(minHeight: 38)
+                .buttonStyle(FlatControlStyle(fill: bgKey, pressedFill: bgKeyPressed, stroke: lineControl))
 
             Button("×") {
                 showFindBar = false
@@ -678,12 +729,11 @@ struct TerminalTabView: View {
                 tab.clearSearch()
                 keyboardFocused = true
             }
-            .font(.system(size: 13, design: .monospaced))
+            .accessibilityLabel("Close find bar")
+            .font(.system(size: 14, design: .monospaced))
             .foregroundColor(textSecondary)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 5)
-            .background(bgKey)
-            .cornerRadius(4)
+            .frame(minWidth: 38, minHeight: 38)
+            .buttonStyle(FlatControlStyle(fill: bgKey, pressedFill: bgKeyPressed, stroke: lineControl))
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
@@ -745,19 +795,17 @@ struct TerminalTabView: View {
                     Text(label)
                         .font(.system(size: 12, design: .monospaced))
                         .foregroundColor(isArmed ? accent : textInk)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background(bgKey)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 4)
-                                .stroke(isArmed ? accent : lineHair, lineWidth: 1)
-                        )
-                        .cornerRadius(4)
+                        .frame(maxWidth: .infinity, minHeight: 40)
                 }
+                .buttonStyle(FlatControlStyle(
+                    fill: isArmed ? accentSubtleBg : bgKey,
+                    pressedFill: isArmed ? accentSubtlePressed : bgKeyPressed,
+                    stroke: isArmed ? accent : lineHair
+                ))
             }
         }
         .padding(.horizontal, 6)
-        .padding(.vertical, 5)
+        .padding(.vertical, 4)
         .background(bgChrome)
     }
 
@@ -1125,38 +1173,69 @@ private struct TabChip: View {
     let onSelect: () -> Void
     let onClose: () -> Void
 
-    private let bgKey = Color(red: 28/255, green: 28/255, blue: 28/255)
+    private let bgChrome = Color(red: 17/255, green: 17/255, blue: 17/255)
+    private let bgTabActive = Color(red: 25/255, green: 25/255, blue: 25/255)
     private let lineHair = Color(red: 34/255, green: 34/255, blue: 34/255)
     private let textInk = Color(red: 242/255, green: 242/255, blue: 242/255)
     private let textSecondary = Color(red: 180/255, green: 180/255, blue: 180/255)
+    private let textMeta = Color(red: 142/255, green: 142/255, blue: 142/255)
     private let accent = Color(red: 88/255, green: 166/255, blue: 255/255)
     private let statusLive = Color(red: 63/255, green: 192/255, blue: 122/255)
+    private let statusIdle = Color(red: 110/255, green: 110/255, blue: 110/255)
 
     var body: some View {
         HStack(spacing: 0) {
             Button(action: onSelect) {
-                Text("\(number) \(TabNames.chip(item.name))")
-                    .foregroundColor(item.isSshConnected ? statusLive : (active ? textInk : textSecondary))
-                    .padding(.leading, 12)
-                    .padding(.trailing, active ? 4 : 12)
-                    .padding(.vertical, 7)
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(item.isSshConnected ? statusLive : statusIdle)
+                        .frame(width: 6, height: 6)
+                    Text("\(number) \(TabNames.chip(item.name))")
+                        .foregroundColor(active ? textInk : textSecondary)
+                }
+                .padding(.leading, 10)
+                .padding(.trailing, active ? 4 : 10)
+                .frame(minHeight: 36)
             }
             .accessibilityLabel("Tab \(number), \(item.name)")
             .accessibilityAddTraits(active ? .isSelected : [])
             if active {
                 Button(action: onClose) {
                     Text("×")
-                        .foregroundColor(textSecondary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
+                        .foregroundColor(textMeta)
+                        .frame(minWidth: 34, minHeight: 36)
                 }
                 .accessibilityLabel("Close tab \(number)")
             }
         }
         .font(.system(size: 12, design: .monospaced))
-        .background(bgKey)
-        .overlay(RoundedRectangle(cornerRadius: 4).stroke(active ? accent : lineHair, lineWidth: 1))
+        .background(active ? bgTabActive : bgChrome)
+        .overlay(
+            Group {
+                if active {
+                    VStack(spacing: 0) {
+                        Spacer()
+                        Rectangle().fill(accent).frame(height: 2)
+                    }
+                } else {
+                    RoundedRectangle(cornerRadius: 4).stroke(lineHair, lineWidth: 1)
+                }
+            }
+        )
         .cornerRadius(4)
+    }
+}
+
+private struct FlatControlStyle: ButtonStyle {
+    let fill: Color
+    let pressedFill: Color
+    let stroke: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(configuration.isPressed ? pressedFill : fill)
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(stroke, lineWidth: 1))
+            .cornerRadius(5)
     }
 }
 

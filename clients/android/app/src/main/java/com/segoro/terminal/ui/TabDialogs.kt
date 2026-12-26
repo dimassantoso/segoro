@@ -22,24 +22,28 @@ object TabDialogs {
             add("Duplicate tab" to onDuplicate)
             if (canClose) add("Close tab" to onClose)
         }
-        AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+        val dialog = AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle(name)
             .setItems(items.map { it.first }.toTypedArray()) { _, which -> items[which].second() }
             .show()
+        TerminalTheme.styleDialog(activity, dialog)
     }
 
     /** [onName] gets the typed text; empty text means "use the automatic name". */
     fun showRename(activity: Activity, customName: String?, autoName: String, onName: (String) -> Unit) {
-        val field = EditText(activity).apply {
-            hint = autoName
-            isSingleLine = true
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            setText(customName.orEmpty())
-            selectAll()
-        }
+        val field = TerminalTheme.styleInput(
+            activity,
+            EditText(activity).apply {
+                hint = autoName
+                isSingleLine = true
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                setText(customName.orEmpty())
+                selectAll()
+            }
+        )
         val wrap = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 8), TerminalTheme.dp(activity, 20), 0)
+            setPadding(TerminalTheme.dp(activity, 20), TerminalTheme.dp(activity, 12), TerminalTheme.dp(activity, 20), 0)
             addView(field)
         }
         val dialog = AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
@@ -51,6 +55,7 @@ object TabDialogs {
             .create()
         dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
         dialog.show()
+        TerminalTheme.styleDialog(activity, dialog)
         field.requestFocus()
     }
 }

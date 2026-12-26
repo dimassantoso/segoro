@@ -26,7 +26,9 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -118,16 +120,20 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
     private lateinit var reconnectBtn: TextView
     private lateinit var sshBtn: TextView
     private lateinit var terminalView: TerminalCanvasView
+    private lateinit var scrollbackBar: LinearLayout
+    private lateinit var scrollbackLabel: TextView
     private lateinit var findBar: LinearLayout
     private lateinit var findInput: EditText
     private lateinit var findCountText: TextView
     private lateinit var safetyBar: TextView
     private lateinit var tabScroll: HorizontalScrollView
     private lateinit var tabRow: LinearLayout
+    private lateinit var tabDivider: View
     private lateinit var suggestScroll: HorizontalScrollView
     private lateinit var suggestRow: LinearLayout
     private lateinit var keyBar: LinearLayout
     private var welcomeView: WelcomeView? = null
+    private var launchOverlay: View? = null
     @Volatile private var onScreen = false
     private var ctrlKeyView: TextView? = null
     private var altKeyView: TextView? = null
@@ -157,12 +163,13 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             fitsSystemWindows = true
         }
 
-        // --- Minimal 42dp Top Bar ---
+        // --- Compact 44dp Top Bar ---
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(TerminalTheme.BG_CHROME)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            minimumHeight = dp(44)
+            setPadding(dp(12), dp(4), dp(8), dp(4))
         }
 
         statusDot = View(this).apply {
@@ -179,83 +186,113 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             text = "segoro ~"
             setTextColor(TerminalTheme.TEXT_INK)
             typeface = Typeface.MONOSPACE
-            textSize = 13f
+            textSize = 13.5f
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
+            minHeight = dp(36)
+            gravity = Gravity.CENTER_VERTICAL
             setOnLongClickListener { showTabMenu(activeTab); true }
         }
         topBar.addView(sessionTitle, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
 
-        reconnectBtn = TextView(this).apply {
-            text = "Retry"
-            visibility = View.GONE
-            setTextColor(TerminalTheme.ACCENT)
-            typeface = Typeface.SANS_SERIF
+        fun topBarButton(
+            label: String,
+            textColor: Int = TerminalTheme.TEXT_INK,
+            fill: Int = TerminalTheme.BG_KEY,
+            pressedFill: Int = TerminalTheme.BG_KEY_PRESSED,
+            stroke: Int = TerminalTheme.LINE_CONTROL,
+            mono: Boolean = false,
+            minW: Int = 36,
+            padH: Int = 10,
+            description: String? = null,
+            action: () -> Unit
+        ): TextView = TextView(this).apply {
+            text = label
+            if (description != null) contentDescription = description
+            setTextColor(textColor)
+            typeface = if (mono) Typeface.MONOSPACE else Typeface.SANS_SERIF
             textSize = 12f
             gravity = Gravity.CENTER
-            background = flatBox(TerminalTheme.BG_KEY, 4, TerminalTheme.ACCENT)
-            setPadding(dp(9), dp(6), dp(9), dp(6))
-            setOnClickListener { reconnectActiveTab() }
+            minHeight = dp(36)
+            minWidth = dp(minW)
+            isFocusable = true
+            isClickable = true
+            background = TerminalTheme.pressableBox(this@MainActivity, fill, pressedFill, 5, stroke)
+            setPadding(dp(padH), dp(6), dp(padH), dp(6))
+            setOnClickListener { action() }
+        }
+
+        reconnectBtn = topBarButton(
+            label = "Retry",
+            textColor = TerminalTheme.ACCENT,
+            fill = TerminalTheme.ACCENT_SUBTLE_BG,
+            pressedFill = TerminalTheme.ACCENT_SUBTLE_PRESSED,
+            stroke = TerminalTheme.ACCENT,
+            padH = 10
+        ) { reconnectActiveTab() }.apply {
+            visibility = View.GONE
         }
         topBar.addView(reconnectBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
             marginStart = dp(6)
         })
 
-        val newTabBtn = TextView(this).apply {
-            text = "+"
-            contentDescription = "New tab"
-            setTextColor(TerminalTheme.TEXT_INK)
-            typeface = Typeface.MONOSPACE
-            textSize = 12f
-            gravity = Gravity.CENTER
-            background = flatBox(TerminalTheme.BG_KEY, 4, TerminalTheme.LINE_CONTROL)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            setOnClickListener { openTab() }
-        }
+        val newTabBtn = topBarButton(
+            label = "+",
+            mono = true,
+            minW = 36,
+            padH = 10,
+            description = "New tab"
+        ) { openTab() }
         topBar.addView(newTabBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
             marginStart = dp(6)
-            marginEnd = dp(6)
         })
 
-        val pasteBtn = TextView(this).apply {
-            text = "Paste"
-            setTextColor(TerminalTheme.TEXT_SECONDARY)
-            typeface = Typeface.SANS_SERIF
-            textSize = 12f
-            gravity = Gravity.CENTER
-            background = flatBox(TerminalTheme.BG_KEY, 4, TerminalTheme.LINE_CONTROL)
-            setPadding(dp(9), dp(6), dp(9), dp(6))
-            setOnClickListener { pasteFromClipboard() }
-        }
+        val pasteBtn = topBarButton(
+            label = "Paste",
+            textColor = TerminalTheme.TEXT_SECONDARY,
+            minW = 44,
+            padH = 10
+        ) { pasteFromClipboard() }
         topBar.addView(pasteBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-            marginEnd = dp(6)
+            marginStart = dp(6)
         })
 
-        sshBtn = TextView(this).apply {
-            text = "SSH"
-            setTextColor(TerminalTheme.TEXT_INK)
-            typeface = Typeface.SANS_SERIF
-            textSize = 12f
-            gravity = Gravity.CENTER
-            background = flatBox(TerminalTheme.BG_KEY, 4, TerminalTheme.LINE_CONTROL)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            setOnClickListener {
-                if (sessionManager.isSshConnected) {
-                    sessionManager.disconnectSsh()
-                } else {
-                    showSshDialog()
-                }
+        sshBtn = topBarButton(
+            label = "SSH",
+            textColor = TerminalTheme.TEXT_INK,
+            minW = 44,
+            padH = 10
+        ) {
+            if (sessionManager.isSshConnected) {
+                sessionManager.disconnectSsh()
+            } else {
+                showSshDialog()
             }
         }
-        topBar.addView(sshBtn)
+        topBar.addView(sshBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            marginStart = dp(8)
+        })
+
+        val menuBtn = topBarButton(
+            label = "···",
+            textColor = TerminalTheme.TEXT_SECONDARY,
+            mono = true,
+            minW = 36,
+            padH = 8,
+            description = "Terminal menu"
+        ) { onLongPressMenu() }
+        topBar.addView(menuBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            marginStart = dp(6)
+        })
+
         root.addView(topBar, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         root.addView(View(this).apply { setBackgroundColor(TerminalTheme.LINE_HAIR) }, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(1)))
 
-        // --- Tab Strip ---
+        // --- Tab Strip (shown only with 2+ tabs) ---
         tabRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setPadding(dp(8), dp(2), dp(8), 0)
         }
         tabScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
@@ -264,10 +301,19 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             addView(tabRow)
         }
         root.addView(tabScroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        tabDivider = View(this).apply {
+            setBackgroundColor(TerminalTheme.LINE_HAIR)
+            visibility = View.GONE
+        }
+        root.addView(tabDivider, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(1)))
 
         // --- Collapsible Find Bar ---
         findBar = buildFindBar()
         root.addView(findBar, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+        // --- Inline Scrollback Strip (never covers terminal output) ---
+        scrollbackBar = buildScrollbackBar()
+        root.addView(scrollbackBar, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         // --- Full-Screen Terminal Canvas ---
         terminalView = TerminalCanvasView(this, this).apply {
@@ -306,15 +352,16 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(TerminalTheme.BG_CHROME)
-            setPadding(dp(6), dp(5), dp(6), dp(5))
+            setPadding(dp(6), dp(4), dp(6), dp(4))
         }
         rebuildKeyBar()
         root.addView(keyBar, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         setContentView(root)
 
+        val coldStart = tabs.isEmpty()
         SessionRegistry.attachUi(this)
-        if (tabs.isNotEmpty()) {
+        if (!coldStart) {
             val idx = SessionRegistry.activeTabIndex.coerceIn(0, tabs.lastIndex)
             selectTab(tabs[idx])
         } else {
@@ -325,10 +372,12 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         networkMonitor.start()
         updateKeepAlive()
 
-        if (prefs.getBoolean(KEY_WELCOME_SEEN, false)) {
-            terminalView.post { terminalView.focusAndShowKeyboard() }
-        } else {
+        if (!prefs.getBoolean(KEY_WELCOME_SEEN, false)) {
             showWelcome()
+        } else if (coldStart) {
+            showColdLaunchScreen()
+        } else {
+            terminalView.post { terminalView.focusAndShowKeyboard() }
         }
     }
 
@@ -348,9 +397,45 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         super.onStop()
     }
 
-    // --- First-Run Welcome ---
+    // --- Cold-Start Launch Screen & First-Run Welcome ---
+
+    private fun showColdLaunchScreen() {
+        terminalView.isFocusable = false
+        terminalView.isFocusableInTouchMode = false
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(TerminalTheme.BG_GROUND)
+            isClickable = true
+            fitsSystemWindows = true
+            addView(
+                ImageView(this@MainActivity).apply {
+                    setImageResource(R.drawable.logo)
+                    contentDescription = "Segoro"
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                },
+                FrameLayout.LayoutParams(dp(200), dp(47), Gravity.CENTER)
+            )
+            setOnClickListener { dismissColdLaunchScreen() }
+        }
+        launchOverlay = overlay
+        addContentView(overlay, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        overlay.postDelayed({ dismissColdLaunchScreen() }, 550L)
+    }
+
+    private fun dismissColdLaunchScreen() {
+        val overlay = launchOverlay ?: return
+        launchOverlay = null
+        (overlay.parent as? ViewGroup)?.removeView(overlay)
+        terminalView.isFocusable = true
+        terminalView.isFocusableInTouchMode = true
+        if (welcomeView == null && !isFinishing && !isDestroyed) {
+            terminalView.post { terminalView.focusAndShowKeyboard() }
+        }
+    }
 
     private fun showWelcome() {
+        dismissColdLaunchScreen()
+        terminalView.isFocusable = false
+        terminalView.isFocusableInTouchMode = false
         val view = WelcomeView(
             context = this,
             onConnect = {
@@ -368,7 +453,65 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         welcomeView = null
         (view.parent as? ViewGroup)?.removeView(view)
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_WELCOME_SEEN, true).apply()
-        terminalView.focusAndShowKeyboard()
+        terminalView.isFocusable = true
+        terminalView.isFocusableInTouchMode = true
+        terminalView.post { terminalView.focusAndShowKeyboard() }
+    }
+
+    // --- Inline Scrollback Strip ---
+
+    private fun buildScrollbackBar(): LinearLayout {
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setBackgroundColor(TerminalTheme.BG_CHROME)
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(4), dp(8), dp(4))
+        }
+        scrollbackLabel = TextView(this).apply {
+            text = "Scrollback"
+            setTextColor(TerminalTheme.TEXT_SECONDARY)
+            typeface = Typeface.MONOSPACE
+            textSize = 12f
+        }
+        row.addView(scrollbackLabel, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+
+        val jumpBtn = TextView(this).apply {
+            text = "Jump to live"
+            setTextColor(TerminalTheme.ACCENT)
+            typeface = Typeface.SANS_SERIF
+            textSize = 12f
+            gravity = Gravity.CENTER
+            minHeight = dp(34)
+            isFocusable = true
+            isClickable = true
+            background = TerminalTheme.pressableBox(
+                this@MainActivity,
+                TerminalTheme.ACCENT_SUBTLE_BG,
+                TerminalTheme.ACCENT_SUBTLE_PRESSED,
+                4,
+                TerminalTheme.ACCENT
+            )
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setOnClickListener { terminalView.resetScroll() }
+        }
+        row.addView(jumpBtn)
+        wrap.addView(row, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        wrap.addView(View(this).apply { setBackgroundColor(TerminalTheme.LINE_HAIR) }, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(1)))
+        return wrap
+    }
+
+    private fun updateScrollbackBar(scrollBack: Int) {
+        if (scrollBack > 0) {
+            val noun = if (scrollBack == 1) "line" else "lines"
+            scrollbackLabel.text = "Scrollback -$scrollBack $noun"
+            scrollbackBar.visibility = View.VISIBLE
+        } else {
+            scrollbackBar.visibility = View.GONE
+        }
     }
 
     // --- Find Bar ---
@@ -379,26 +522,27 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
             setBackgroundColor(TerminalTheme.BG_CHROME)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setPadding(dp(10), dp(5), dp(10), dp(5))
         }
 
-        findInput = EditText(this).apply {
-            hint = "Find in scrollback"
-            setHintTextColor(TerminalTheme.TEXT_META)
-            setTextColor(TerminalTheme.TEXT_INK)
-            typeface = Typeface.MONOSPACE
-            textSize = 12f
-            isSingleLine = true
-            background = flatBox(TerminalTheme.BG_KEY, 4, TerminalTheme.LINE_CONTROL)
-            setPadding(dp(8), dp(5), dp(8), dp(5))
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-                override fun afterTextChanged(s: Editable?) {
-                    runFindQuery(s?.toString().orEmpty())
-                }
-            })
+        findInput = TerminalTheme.styleInput(
+            this,
+            EditText(this).apply {
+                hint = "Find in scrollback"
+                isSingleLine = true
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                    override fun afterTextChanged(s: Editable?) {
+                        runFindQuery(s?.toString().orEmpty())
+                    }
+                })
+            }
+        ).apply {
+            textSize = 12.5f
+            minHeight = dp(38)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
         }
         bar.addView(findInput, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
 
@@ -406,29 +550,40 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             text = "0/0"
             setTextColor(TerminalTheme.TEXT_META)
             typeface = Typeface.MONOSPACE
-            textSize = 11f
+            textSize = 11.5f
             setPadding(dp(8), 0, dp(8), 0)
         }
         bar.addView(findCountText)
 
-        fun navBtn(label: String, action: () -> Unit): TextView = TextView(this).apply {
+        fun navBtn(label: String, description: String, action: () -> Unit): TextView = TextView(this).apply {
             text = label
+            contentDescription = description
             textSize = 12f
             typeface = Typeface.MONOSPACE
             setTextColor(TerminalTheme.TEXT_INK)
             gravity = Gravity.CENTER
-            background = flatBox(TerminalTheme.BG_KEY, 4, TerminalTheme.LINE_CONTROL)
-            setPadding(dp(9), dp(5), dp(9), dp(5))
+            minHeight = dp(38)
+            minWidth = dp(38)
+            isFocusable = true
+            isClickable = true
+            background = TerminalTheme.pressableBox(
+                this@MainActivity,
+                TerminalTheme.BG_KEY,
+                TerminalTheme.BG_KEY_PRESSED,
+                5,
+                TerminalTheme.LINE_CONTROL
+            )
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             setOnClickListener { action() }
         }
 
-        bar.addView(navBtn("Prev") { stepSearchMatch(1) }, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-            marginEnd = dp(4)
+        bar.addView(navBtn("Prev", "Previous match") { stepSearchMatch(1) }, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(5)
         })
-        bar.addView(navBtn("Next") { stepSearchMatch(-1) }, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-            marginEnd = dp(4)
+        bar.addView(navBtn("Next", "Next match") { stepSearchMatch(-1) }, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            marginEnd = dp(5)
         })
-        bar.addView(navBtn("×") { closeFindBar() })
+        bar.addView(navBtn("×", "Close find bar") { closeFindBar() })
         return bar
     }
 
@@ -587,15 +742,35 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             else -> "segoro ~"
         }
         sessionTitle.text = displayTitle
-        sshBtn.text = if (sshLabel != null) "Disconnect" else "SSH"
-        sshBtn.setTextColor(if (sshLabel != null) TerminalTheme.DANGER_INK else TerminalTheme.TEXT_INK)
+        val connected = sshLabel != null
+        sshBtn.text = if (connected) "Disconnect" else "SSH"
+        sshBtn.setTextColor(if (connected) TerminalTheme.DANGER_INK else TerminalTheme.TEXT_INK)
+        sshBtn.background = if (connected) {
+            TerminalTheme.pressableBox(
+                this,
+                TerminalTheme.DANGER_BG,
+                TerminalTheme.DANGER_PRESSED,
+                5,
+                TerminalTheme.DANGER_LINE
+            )
+        } else {
+            TerminalTheme.pressableBox(
+                this,
+                TerminalTheme.BG_KEY,
+                TerminalTheme.BG_KEY_PRESSED,
+                5,
+                TerminalTheme.LINE_CONTROL
+            )
+        }
 
         val canReconnect = sshLabel == null && !activeTab.sessionManager.isSshActive && activeTab.lastSshTarget != null
         reconnectBtn.visibility = if (canReconnect) View.VISIBLE else View.GONE
 
         tabRow.removeAllViews()
-        tabScroll.visibility = if (tabs.size > 1) View.VISIBLE else View.GONE
-        if (tabs.size <= 1) return
+        val showTabs = tabs.size > 1
+        tabScroll.visibility = if (showTabs) View.VISIBLE else View.GONE
+        tabDivider.visibility = if (showTabs) View.VISIBLE else View.GONE
+        if (!showTabs) return
         tabs.forEachIndexed { i, tab ->
             val lp = LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
                 if (i > 0) marginStart = dp(6)
@@ -615,34 +790,54 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         val name = tab.name
         val chip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = flatBox(TerminalTheme.BG_KEY, 4, if (active) TerminalTheme.ACCENT else TerminalTheme.LINE_HAIR)
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(36)
+            background = TerminalTheme.tabBox(this@MainActivity, active)
         }
-        chip.addView(TextView(this).apply {
+
+        val labelArea = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isFocusable = true
+            isClickable = true
+            setPadding(dp(10), dp(7), dp(if (active) 4 else 10), dp(7))
+            setOnClickListener { if (tab !== activeTab) selectTab(tab) }
+            setOnLongClickListener { showTabMenu(tab); true }
+        }
+
+        val dot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(if (tab.sshLabel != null) TerminalTheme.STATUS_LIVE else TerminalTheme.STATUS_IDLE)
+            }
+        }
+        labelArea.addView(dot, LinearLayout.LayoutParams(dp(6), dp(6)).apply {
+            marginEnd = dp(6)
+        })
+
+        labelArea.addView(TextView(this).apply {
             text = "$number ${TabNames.chip(name)}"
             contentDescription = "Tab $number, $name"
             isSelected = active
             textSize = 12f
             typeface = Typeface.MONOSPACE
-            setTextColor(
-                when {
-                    tab.sshLabel != null -> TerminalTheme.STATUS_LIVE
-                    active -> TerminalTheme.TEXT_INK
-                    else -> TerminalTheme.TEXT_SECONDARY
-                }
-            )
-            setPadding(dp(12), dp(8), dp(if (active) 4 else 12), dp(8))
-            setOnClickListener { if (tab !== activeTab) selectTab(tab) }
-            setOnLongClickListener { showTabMenu(tab); true }
+            setTextColor(if (active) TerminalTheme.TEXT_INK else TerminalTheme.TEXT_SECONDARY)
         })
+        chip.addView(labelArea)
+
         if (active) {
             chip.addView(TextView(this).apply {
                 text = "×"
                 contentDescription = "Close tab $number"
                 textSize = 14f
                 typeface = Typeface.MONOSPACE
-                setTextColor(TerminalTheme.TEXT_SECONDARY)
+                setTextColor(TerminalTheme.TEXT_META)
                 gravity = Gravity.CENTER
-                setPadding(dp(12), 0, dp(12), 0)
+                minWidth = dp(34)
+                minHeight = dp(34)
+                isFocusable = true
+                isClickable = true
+                setPadding(dp(8), 0, dp(10), 0)
                 setOnClickListener { closeTab(tab) }
             }, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
         }
@@ -692,6 +887,24 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
 
     // --- Keybar & Sticky CTRL / ALT ---
 
+    private fun keyBox(armed: Boolean) = if (armed) {
+        TerminalTheme.pressableBox(
+            this,
+            TerminalTheme.ACCENT_SUBTLE_BG,
+            TerminalTheme.ACCENT_SUBTLE_PRESSED,
+            5,
+            TerminalTheme.ACCENT
+        )
+    } else {
+        TerminalTheme.pressableBox(
+            this,
+            TerminalTheme.BG_KEY,
+            TerminalTheme.BG_KEY_PRESSED,
+            5,
+            TerminalTheme.LINE_HAIR
+        )
+    }
+
     private fun rebuildKeyBar() {
         keyBar.removeAllViews()
         ctrlKeyView = null
@@ -706,7 +919,10 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
                 typeface = Typeface.MONOSPACE
                 setTextColor(if (isArmed) TerminalTheme.ACCENT else TerminalTheme.TEXT_INK)
                 gravity = Gravity.CENTER
-                background = flatBox(TerminalTheme.BG_KEY, 4, if (isArmed) TerminalTheme.ACCENT else TerminalTheme.LINE_HAIR)
+                minHeight = dp(40)
+                isFocusable = true
+                isClickable = true
+                background = keyBox(isArmed)
                 setPadding(dp(2), dp(8), dp(2), dp(8))
                 setOnClickListener { handleKeyBarTap(label) }
             }
@@ -724,7 +940,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         runOnUiThread {
             ctrlKeyView?.let { v ->
                 v.setTextColor(if (armed) TerminalTheme.ACCENT else TerminalTheme.TEXT_INK)
-                v.background = flatBox(TerminalTheme.BG_KEY, 4, if (armed) TerminalTheme.ACCENT else TerminalTheme.LINE_HAIR)
+                v.background = keyBox(armed)
             }
         }
     }
@@ -734,7 +950,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
         runOnUiThread {
             altKeyView?.let { v ->
                 v.setTextColor(if (armed) TerminalTheme.ACCENT else TerminalTheme.TEXT_INK)
-                v.background = flatBox(TerminalTheme.BG_KEY, 4, if (armed) TerminalTheme.ACCENT else TerminalTheme.LINE_HAIR)
+                v.background = keyBox(armed)
             }
         }
     }
@@ -919,6 +1135,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
     }
 
     override fun onScrollChanged(scrollBack: Int) {
+        updateScrollbackBar(scrollBack)
         scheduleRender()
     }
 
@@ -948,6 +1165,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             add("Larger text")
             add("Smaller text")
             add("Clear screen")
+            add("Welcome guide")
         }
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setItems(items.toTypedArray()) { _, which ->
@@ -990,9 +1208,11 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
                             writeLocalPrompt(freshLine = false)
                         }
                     }
+                    "Welcome guide" -> showWelcome()
                 }
             }
             .show()
+            .also { TerminalTheme.styleDialog(this, it) }
     }
 
     private fun openBatterySettings() {
@@ -1162,6 +1382,7 @@ class MainActivity : Activity(), TerminalInputListener, TabEventCallback {
             }
             .setNegativeButton("Cancel", null)
             .show()
+            .also { TerminalTheme.styleDialog(this, it) }
     }
 
     override fun onCopyText(text: String) {
